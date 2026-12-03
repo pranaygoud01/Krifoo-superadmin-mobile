@@ -140,6 +140,8 @@ export default function RootLayout() {
                 <Stack.Screen name="store-profile" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="operation-settings" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="delivery-settings" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="delivery-zones" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="delivery-hours" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="operational-timings" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="sound-settings" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="payout-settings" options={{ animation: 'slide_from_right' }} />

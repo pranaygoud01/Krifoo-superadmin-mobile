@@ -5,7 +5,11 @@ import { Colors } from '../constants/colors';
 import { restaurantOwnerService } from '../services/restaurant-owner.service';
 import { useToast } from '../context/ToastContext';
 import { LogoPicker } from '../components/settings/LogoPicker';
-import { Store, User, MapPin, Mail, Lock, TriangleAlert, Check, Search, ExternalLink } from 'lucide-react-native';
+import { Store, User, MapPin, Mail, Lock, TriangleAlert, Check, Search, ExternalLink, Trash2 } from 'lucide-react-native';
+import { useRouter } from 'expo-router';
+import { useAuth } from '../context/AuthContext';
+import { ConfirmModal } from '../components/ConfirmModal';
+import { SearchableSelect } from '../components/SearchableSelect';
 import { AddressFinderSheet } from '../components/settings/AddressFinderSheet';
 import type { AddressMatch } from '../services/location.service';
 import {
@@ -17,6 +21,7 @@ import {
   FormSection,
   LoadingState,
   Notice,
+  PrimaryButton,
   SAVE_BAR_SPACE,
   SaveBar,
   formStyles,
@@ -134,6 +139,30 @@ function validate(f: ProfileForm): Partial<Record<FormKey, string>> {
 export default function StoreProfileScreen() {
   const { showToast } = useToast();
   const { gutter, isTablet, isCompact } = useFormLayout();
+  const router = useRouter();
+  const { logout } = useAuth();
+  const [deleteVisible, setDeleteVisible] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  const deleteAccount = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    try {
+      const res = await restaurantOwnerService.deleteAccount();
+      if (res.success) {
+        setDeleteVisible(false);
+        await logout();
+        showToast({ title: 'Account deleted', message: 'Your store account and data have been permanently deleted.', type: 'success' });
+        router.replace('/login');
+      } else {
+        showToast({ title: 'Delete failed', message: res.message || 'Please contact support.', type: 'error' });
+      }
+    } catch (e: any) {
+      showToast({ title: 'Delete failed', message: e?.message || 'Could not reach the server.', type: 'error' });
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -285,31 +314,14 @@ export default function StoreProfileScreen() {
                 {...bind('restaurantName')}
               />
               <Text style={styles.label}>Business type</Text>
-              <View style={styles.typeGrid}>
-                {BUSINESS_TYPES.map((t) => {
-                  const active = form.restaurantType === t.value;
-                  return (
-                    <TouchableOpacity
-                      key={t.value}
-                      style={[styles.typeCard, { flexBasis: isTablet ? '23%' : '47%' }, active && styles.typeCardActive]}
-                      onPress={() => set('restaurantType', t.value)}
-                      activeOpacity={0.8}
-                      accessibilityRole="radio"
-                      accessibilityState={{ selected: active }}
-                    >
-                      <View style={styles.typeHead}>
-                        <Text style={[styles.typeLabel, active && styles.typeLabelActive]} numberOfLines={1}>
-                          {t.label}
-                        </Text>
-                        {active && <Check size={16} color={Colors.primary} strokeWidth={3} />}
-                      </View>
-                      <Text style={styles.typeDesc} numberOfLines={1}>
-                        {t.desc}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
+              <SearchableSelect
+                title="Business type"
+                searchable={false}
+                value={form.restaurantType}
+                onChange={(v) => set('restaurantType', v as BusinessType)}
+                options={BUSINESS_TYPES.map((t) => ({ value: t.value, label: t.label, description: t.desc }))}
+              />
+              <Text style={styles.typeHint}>{BUSINESS_TYPES.find((t) => t.value === form.restaurantType)?.desc}</Text>
               {losingDining && (
                 <Notice tone="warning" icon={TriangleAlert} title="Dine-in will be turned off">
                   Only “Food & Dining” stores can take table bookings and dine-in orders. Saving this change disables them.
@@ -358,18 +370,20 @@ export default function StoreProfileScreen() {
             {/* Address */}
             <FormSection icon={MapPin} title="Address" description="Used for delivery distances and shown to customers.">
               <TouchableOpacity
-                style={styles.findBtn}
+                style={[styles.findBtn, hasPin && !pinStale && styles.findBtnQuiet]}
                 onPress={() => setFinderOpen(true)}
                 activeOpacity={0.8}
                 accessibilityRole="button"
-                accessibilityLabel="Find your address"
+                accessibilityLabel={hasPin ? 'Change address' : 'Find your address'}
               >
                 <View style={styles.findIcon}>
                   <Search size={18} color={Colors.primary} />
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.findTitle}>{hasPin ? 'Search again' : 'Find your address'}</Text>
-                  <Text style={styles.findSub}>Search a postcode or street to fill this in and pin the map location</Text>
+                  <Text style={[styles.findTitle, hasPin && !pinStale && { color: Colors.text }]}>
+                    {hasPin ? 'Change address' : 'Find your address'}
+                  </Text>
+                  <Text style={styles.findSub}>Search a postcode or street. It fills in the fields and sets the map location.</Text>
                 </View>
               </TouchableOpacity>
 
@@ -416,9 +430,30 @@ export default function StoreProfileScreen() {
                 </TouchableOpacity>
               )}
             </FormSection>
+
+            {/* Delete account */}
+            <FormSection
+              icon={Trash2}
+              tone="danger"
+              title="Delete account"
+              description="Permanently removes your store, menu, order history and account. This can’t be undone."
+            >
+              <PrimaryButton label="Delete my account" tone="danger" icon={Trash2} onPress={() => setDeleteVisible(true)} />
+            </FormSection>
           </FormFrame>
         </ScrollView>
       )}
+
+      <ConfirmModal
+        visible={deleteVisible}
+        title="Delete your store account?"
+        message="This permanently erases your store profile, menu items, order history and account data. This can’t be undone."
+        confirmText={deleting ? 'Deleting…' : 'Delete account'}
+        cancelText="Cancel"
+        isDestructive
+        onConfirm={deleteAccount}
+        onClose={() => !deleting && setDeleteVisible(false)}
+      />
 
       <AddressFinderSheet
         visible={finderOpen}
@@ -444,20 +479,7 @@ export default function StoreProfileScreen() {
 
 const styles = StyleSheet.create({
   label: { fontSize: 13, fontWeight: '700', color: Colors.text, marginBottom: 8 },
-  typeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 14 },
-  typeCard: {
-    flexGrow: 1,
-    padding: 12,
-    borderRadius: 12,
-    borderWidth: 1.5,
-    borderColor: Colors.cardBorder,
-    backgroundColor: Colors.cardSurface,
-  },
-  typeCardActive: { borderColor: Colors.primary, backgroundColor: Colors.primaryLight },
-  typeHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
-  typeLabel: { flexShrink: 1, fontSize: 14, fontWeight: '800', color: Colors.text },
-  typeLabelActive: { color: Colors.primaryDark },
-  typeDesc: { fontSize: 12, color: Colors.textMuted, marginTop: 2 },
+  typeHint: { fontSize: 12, color: Colors.textSubtle, marginTop: 6, marginBottom: 14 },
   findBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -469,6 +491,7 @@ const styles = StyleSheet.create({
     borderColor: Colors.primary,
     backgroundColor: Colors.primaryLight,
   },
+  findBtnQuiet: { borderColor: Colors.cardBorder, backgroundColor: Colors.cardSurface },
   findIcon: { width: 36, height: 36, borderRadius: 18, backgroundColor: Colors.background, alignItems: 'center', justifyContent: 'center' },
   findTitle: { fontSize: 15, fontWeight: '700', color: Colors.primaryDark },
   findSub: { fontSize: 12, color: Colors.textMuted, marginTop: 2 },

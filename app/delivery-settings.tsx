@@ -1,16 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, KeyboardAvoidingView } from 'react-native';
+import { useRouter } from 'expo-router';
 import { ScreenHeader } from '../components/ScreenHeader';
 import { Colors } from '../constants/colors';
 import { restaurantOwnerService } from '../services/restaurant-owner.service';
+import { deliveryZonesService, type KrifooDeliveryCharges } from '../services/delivery-zones.service';
 import { useToast } from '../context/ToastContext';
-import { Clock, MapPin, PoundSterling, Calculator } from 'lucide-react-native';
+import { Clock, ShoppingCart, Receipt, Info, MapPinned, Globe } from 'lucide-react-native';
 import {
   ErrorView,
-  FieldRow,
   FormFrame,
   FormSection,
+  HeaderPillButton,
   LoadingState,
+  Notice,
   SAVE_BAR_SPACE,
   SaveBar,
   StepperField,
@@ -21,67 +24,44 @@ import {
   useUnsavedChangesGuard,
 } from '../components/settings/FormKit';
 import { KEYBOARD_BEHAVIOR } from '../utils/keyboard';
+import { tierRows } from '../utils/settingsSummary';
 
 /**
- * Standard (Krifoo platform) delivery settings for a restaurant owner.
- * Backend: GET /api/restaurants/me, PUT /api/restaurants/settings (validated).
- *   defaultDeliveryTime: integer 5–180, handlingChargesPercentage: number ≥ 0 (≤ 2 dp),
- *   deliverySettings: { freeDeliveryRadius 0–50, maxDeliveryRadius 0–100, chargePerMile 0–50 }, free ≤ max.
- * We only use the validated /settings endpoint — the old fallback to PUT /profile skipped validation.
+ * Krifoo app delivery: the delivery estimate, the minimum order, and (read-only) what customers pay.
+ * Backend: GET /api/restaurants/me, PUT /api/restaurants/settings { defaultDeliveryTime 5–180, minOrderValue £0–500 },
+ *          GET /api/restaurants/delivery-charges (Krifoo's charge tiers + handling charge, set by the super admin).
+ * The old "free delivery within", "charge per mile", "maximum distance" and "handling %" fields are not
+ * shown: Krifoo app checkout never used them (orderCalculation.calculateDeliveryFee / calculateOrderPricing).
+ * Their stored values are left untouched.
  */
 
-type DeliveryForm = {
-  defaultDeliveryTime: string;
-  freeDeliveryRadius: string;
-  maxDeliveryRadius: string;
-  chargePerMile: string;
-  handlingChargesPercentage: string;
-};
+type Form = { defaultDeliveryTime: string; minOrderValue: string };
 
-const EMPTY: DeliveryForm = {
-  defaultDeliveryTime: '30',
-  freeDeliveryRadius: '2',
-  maxDeliveryRadius: '10',
-  chargePerMile: '1.00',
-  handlingChargesPercentage: '0',
-};
-
-const fmt = (n: unknown, fallback: number, decimals = 0) => {
-  const v = typeof n === 'number' && !isNaN(n) ? n : fallback;
-  return decimals ? v.toFixed(decimals) : String(v);
-};
-
-const toForm = (r: any): DeliveryForm => ({
-  defaultDeliveryTime: fmt(r?.defaultDeliveryTime, 30),
-  freeDeliveryRadius: fmt(r?.deliverySettings?.freeDeliveryRadius, 2),
-  maxDeliveryRadius: fmt(r?.deliverySettings?.maxDeliveryRadius, 10),
-  chargePerMile: fmt(r?.deliverySettings?.chargePerMile, 1, 2),
-  handlingChargesPercentage: fmt(r?.handlingChargesPercentage, 0),
+const toForm = (r: any): Form => ({
+  defaultDeliveryTime: String(typeof r?.defaultDeliveryTime === 'number' ? r.defaultDeliveryTime : 30),
+  minOrderValue: (Number(r?.deliverySettings?.minOrderValue) || 0).toFixed(2),
 });
 
-function validate(f: DeliveryForm): Partial<Record<keyof DeliveryForm, string>> {
-  const e: Partial<Record<keyof DeliveryForm, string>> = {};
-  e.defaultDeliveryTime = numberError(f.defaultDeliveryTime, 5, 180, { integer: true });
-  e.freeDeliveryRadius = numberError(f.freeDeliveryRadius, 0, 50);
-  e.maxDeliveryRadius = numberError(f.maxDeliveryRadius, 0.5, 100);
-  e.chargePerMile = numberError(f.chargePerMile, 0, 50);
-  e.handlingChargesPercentage = numberError(f.handlingChargesPercentage, 0, 100);
-  if (!e.freeDeliveryRadius && !e.maxDeliveryRadius && Number(f.freeDeliveryRadius) > Number(f.maxDeliveryRadius)) {
-    e.freeDeliveryRadius = 'Can’t be more than the maximum delivery radius.';
-  }
-  (Object.keys(e) as (keyof DeliveryForm)[]).forEach((k) => e[k] === undefined && delete e[k]);
+function validate(f: Form): Partial<Record<keyof Form, string>> {
+  const e: Partial<Record<keyof Form, string>> = {};
+  const t = numberError(f.defaultDeliveryTime, 5, 180, { integer: true });
+  const m = numberError(f.minOrderValue, 0, 500);
+  if (t) e.defaultDeliveryTime = t;
+  if (m) e.minOrderValue = m;
   return e;
 }
 
-export default function DeliverySettingsScreen() {
+export default function DeliveryTimeChargesScreen() {
+  const router = useRouter();
   const { showToast } = useToast();
   const { gutter, isTablet } = useFormLayout();
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState<DeliveryForm>(EMPTY);
-  const [saved, setSaved] = useState<DeliveryForm>(EMPTY);
+  const [form, setForm] = useState<Form>(toForm(null));
+  const [saved, setSaved] = useState<Form>(toForm(null));
+  const [charges, setCharges] = useState<KrifooDeliveryCharges | null>(null);
 
   const dirty = !isEqualJSON(form, saved);
   useUnsavedChangesGuard(dirty);
@@ -92,7 +72,10 @@ export default function DeliverySettingsScreen() {
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await restaurantOwnerService.getRestaurantProfile();
+      const [res, chargeRes] = await Promise.all([
+        restaurantOwnerService.getRestaurantProfile(),
+        deliveryZonesService.getKrifooCharges().catch(() => null),
+      ]);
       if (res.success && res.data) {
         const f = toForm(res.data);
         setForm(f);
@@ -100,6 +83,7 @@ export default function DeliverySettingsScreen() {
       } else {
         setLoadError(res.message || 'Delivery settings could not be loaded.');
       }
+      if (chargeRes?.success && chargeRes.data) setCharges(chargeRes.data);
     } catch (e: any) {
       setLoadError(e?.message || 'Could not reach the server.');
     } finally {
@@ -111,7 +95,7 @@ export default function DeliverySettingsScreen() {
     load();
   }, [load]);
 
-  const set = (key: keyof DeliveryForm) => (v: string) => setForm((prev) => ({ ...prev, [key]: v }));
+  const set = (key: keyof Form) => (v: string) => setForm((prev) => ({ ...prev, [key]: v }));
 
   const save = async () => {
     if (errorCount) {
@@ -122,20 +106,14 @@ export default function DeliverySettingsScreen() {
     try {
       const res = await restaurantOwnerService.updateRestaurantSettings({
         defaultDeliveryTime: parseInt(form.defaultDeliveryTime, 10),
-        handlingChargesPercentage: Number(form.handlingChargesPercentage),
-        deliverySettings: {
-          freeDeliveryRadius: Number(form.freeDeliveryRadius),
-          maxDeliveryRadius: Number(form.maxDeliveryRadius),
-          chargePerMile: Number(form.chargePerMile),
-        },
+        minOrderValue: Number(Number(form.minOrderValue).toFixed(2)),
       });
       if (res.success) {
-        // Re-read so the screen shows exactly what the server stored.
         const fresh = await restaurantOwnerService.getRestaurantProfile();
         const stored = fresh.success && fresh.data ? toForm(fresh.data) : form;
         setForm(stored);
         setSaved(stored);
-        showToast({ title: 'Delivery settings saved', message: 'New orders will use these values.', type: 'success' });
+        showToast({ title: 'Saved', message: 'New Krifoo app orders use these values.', type: 'success' });
       } else {
         showToast({ title: 'Save failed', message: res.message || 'Could not save delivery settings.', type: 'error' });
       }
@@ -146,23 +124,12 @@ export default function DeliverySettingsScreen() {
     }
   };
 
-  // Live fee examples (only when the radius/rate values are valid).
-  const free = Number(form.freeDeliveryRadius);
-  const max = Number(form.maxDeliveryRadius);
-  const rate = Number(form.chargePerMile);
-  const canPreview = !errors.freeDeliveryRadius && !errors.maxDeliveryRadius && !errors.chargePerMile;
-  const examples = useMemo(() => {
-    if (!canPreview) return [];
-    const points = Array.from(new Set([Math.min(1, max), Math.min(free + 1, max), Math.min(free + 3, max), max]))
-      .filter((d) => d > 0)
-      .sort((a, b) => a - b)
-      .slice(0, 4);
-    return points.map((d) => ({ distance: d, fee: d <= free ? 0 : (d - free) * rate }));
-  }, [canPreview, free, max, rate]);
+  const rows = charges ? tierRows(charges.tiers) : [];
+  const lastTier = charges?.tiers.length ? Math.max(...charges.tiers.map((t) => t.maxDistance)) : null;
 
   return (
     <KeyboardAvoidingView style={formStyles.screen} behavior={KEYBOARD_BEHAVIOR}>
-      <ScreenHeader title="Delivery settings" subtitle="Krifoo app delivery area and fees" />
+      <ScreenHeader title="Delivery time & charges" subtitle="Krifoo app delivery" />
 
       {loading ? (
         <LoadingState label="Loading delivery settings…" />
@@ -175,126 +142,97 @@ export default function DeliverySettingsScreen() {
           showsVerticalScrollIndicator={false}
         >
           <FormFrame>
-            <FormSection icon={Clock} title="Delivery time" description="The estimate customers see at checkout. You can still change it per order.">
-              <StepperField
-                label="Default delivery time"
-                value={form.defaultDeliveryTime}
-                onChange={set('defaultDeliveryTime')}
-                step={5}
-                min={5}
-                max={180}
-                suffix="min"
-                presets={[20, 30, 45, 60]}
-                formatPreset={(n) => `${n} min`}
-                hint="Between 5 and 180 minutes."
-                error={errors.defaultDeliveryTime}
-              />
-            </FormSection>
+            <View style={isTablet ? styles.twoCol : undefined}>
+              <View style={isTablet ? styles.col : undefined}>
+                <FormSection icon={Clock} title="Delivery time" description="The delivery estimate customers see at checkout.">
+                  <StepperField
+                    label="Usual delivery time"
+                    value={form.defaultDeliveryTime}
+                    onChange={set('defaultDeliveryTime')}
+                    step={5}
+                    min={5}
+                    max={180}
+                    suffix="min"
+                    presets={[20, 30, 45, 60]}
+                    formatPreset={(n) => `${n} min`}
+                    hint="5 to 180 minutes. You can still change it on each order."
+                    error={errors.defaultDeliveryTime}
+                  />
+                </FormSection>
+              </View>
+              <View style={isTablet ? styles.col : undefined}>
+                <FormSection icon={ShoppingCart} title="Minimum order" description="The smallest basket you’ll deliver.">
+                  <StepperField
+                    label="Minimum for delivery"
+                    value={form.minOrderValue}
+                    onChange={set('minOrderValue')}
+                    step={1}
+                    min={0}
+                    max={500}
+                    decimals={2}
+                    prefix="£"
+                    presets={[0, 10, 15, 20]}
+                    formatPreset={(n) => (n === 0 ? 'None' : `£${n}`)}
+                    hint="Items total, before fees. £0 means no minimum. Pickup and your till aren’t affected."
+                    error={errors.minOrderValue}
+                  />
+                </FormSection>
+              </View>
+            </View>
 
-            <FormSection icon={MapPin} title="Delivery area" description="How far you deliver, and where delivery is free.">
-              <FieldRow stack={!isTablet}>
-                <StepperField
-                  label="Free delivery within"
-                  value={form.freeDeliveryRadius}
-                  onChange={set('freeDeliveryRadius')}
-                  step={0.5}
-                  min={0}
-                  max={50}
-                  decimals={1}
-                  suffix="mi"
-                  presets={[0, 1, 2, 3]}
-                  formatPreset={(n) => (n === 0 ? 'None' : `${n} mi`)}
-                  hint="0 means every delivery is charged."
-                  error={errors.freeDeliveryRadius}
-                />
-                <StepperField
-                  label="Maximum delivery distance"
-                  value={form.maxDeliveryRadius}
-                  onChange={set('maxDeliveryRadius')}
-                  step={1}
-                  min={0.5}
-                  max={100}
-                  decimals={1}
-                  suffix="mi"
-                  presets={[5, 10, 15]}
-                  formatPreset={(n) => `${n} mi`}
-                  hint="Orders further away can’t be placed."
-                  error={errors.maxDeliveryRadius}
-                />
-              </FieldRow>
-            </FormSection>
-
-            <FormSection icon={PoundSterling} title="Fees" description="Charged on top of the order total.">
-              <FieldRow stack={!isTablet}>
-                <StepperField
-                  label="Charge per mile"
-                  value={form.chargePerMile}
-                  onChange={set('chargePerMile')}
-                  step={0.25}
-                  min={0}
-                  max={50}
-                  decimals={2}
-                  prefix="£"
-                  presets={[0.5, 1, 1.5, 2]}
-                  formatPreset={(n) => `£${n.toFixed(2)}`}
-                  hint="For each mile beyond the free area."
-                  error={errors.chargePerMile}
-                />
-                <StepperField
-                  label="Handling fee"
-                  value={form.handlingChargesPercentage}
-                  onChange={set('handlingChargesPercentage')}
-                  step={0.5}
-                  min={0}
-                  max={100}
-                  decimals={1}
-                  suffix="%"
-                  presets={[0, 2.5, 5]}
-                  formatPreset={(n) => `${n}%`}
-                  hint="Percentage added to each order for packaging."
-                  error={errors.handlingChargesPercentage}
-                />
-              </FieldRow>
-            </FormSection>
-
-            <FormSection icon={Calculator} title="What customers pay" description="Delivery fee examples with these settings.">
-              {examples.length ? (
-                <View style={styles.table}>
-                  {examples.map((ex, i) => (
-                    <View key={ex.distance} style={[styles.tr, i < examples.length - 1 && styles.trDivider]}>
-                      <Text style={styles.td}>{ex.distance} mi away</Text>
-                      <Text style={[styles.tdValue, ex.fee === 0 && styles.free]}>
-                        {ex.fee === 0 ? 'Free' : `£${ex.fee.toFixed(2)}`}
-                      </Text>
+            <FormSection icon={Receipt} title="What customers pay" description="Delivery charges on the Krifoo app. Krifoo sets these.">
+              {charges ? (
+                <>
+                  <View style={styles.table}>
+                    {rows.map((row) => (
+                      <View key={row.label} style={[styles.tr, styles.trDivider]}>
+                        <Text style={styles.td}>{row.label}</Text>
+                        <Text style={[styles.tdValue, row.fee === 'Free' && styles.free]}>{row.fee}</Text>
+                      </View>
+                    ))}
+                    <View style={styles.tr}>
+                      <Text style={styles.td}>Handling charge, every order</Text>
+                      <Text style={styles.tdValue}>£{charges.handlingCharge.toFixed(2)}</Text>
                     </View>
-                  ))}
-                  <Text style={styles.footnote}>Beyond {max} mi, delivery isn’t available.</Text>
-                </View>
+                  </View>
+                  {lastTier !== null && (
+                    <Text style={styles.footnote}>
+                      Beyond {lastTier} mi there’s no delivery, even if your delivery distance is larger. Only addresses
+                      whose postcode is on your list can still order, with no delivery charge.
+                    </Text>
+                  )}
+                  <View style={{ marginTop: 12 }}>
+                    <Notice tone="info" icon={Info}>
+                      To change these charges, contact Krifoo support. Your website can use its own fees.
+                    </Notice>
+                  </View>
+                </>
               ) : (
-                <Text style={styles.footnote}>Fix the highlighted values to see examples.</Text>
+                <Text style={styles.footnote}>Delivery charges couldn’t be loaded. Reopen this screen to try again.</Text>
               )}
+              <View style={styles.links}>
+                <HeaderPillButton label="Delivery area" icon={MapPinned} onPress={() => router.push('/delivery-zones')} />
+                <HeaderPillButton label="Website fees" icon={Globe} onPress={() => router.push('/external-website-settings')} />
+              </View>
             </FormSection>
           </FormFrame>
         </ScrollView>
       )}
 
-      <SaveBar
-        visible={dirty && !loading}
-        saving={saving}
-        errorCount={errorCount}
-        onSave={save}
-        onDiscard={() => setForm(saved)}
-      />
+      <SaveBar visible={dirty && !loading} saving={saving} errorCount={errorCount} onSave={save} onDiscard={() => setForm(saved)} />
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
+  twoCol: { flexDirection: 'row', gap: 16 },
+  col: { flex: 1 },
   table: { borderRadius: 12, borderWidth: 1, borderColor: Colors.cardBorder, overflow: 'hidden' },
   tr: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 12 },
   trDivider: { borderBottomWidth: 1, borderBottomColor: Colors.cardBorder },
-  td: { fontSize: 14, color: Colors.text, fontWeight: '600' },
+  td: { flex: 1, fontSize: 14, color: Colors.text, fontWeight: '600' },
   tdValue: { fontSize: 15, fontWeight: '800', color: Colors.text },
   free: { color: Colors.success },
-  footnote: { fontSize: 12, color: Colors.textSubtle, padding: 12, paddingTop: 10 },
+  footnote: { fontSize: 12, lineHeight: 17, color: Colors.textSubtle, marginTop: 10 },
+  links: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 14 },
 });

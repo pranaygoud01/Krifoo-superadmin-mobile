@@ -6,11 +6,22 @@ import { Colors } from '../constants/colors';
 import { RestaurantSettingsSkeleton } from '../components/Skeleton';
 import { restaurantOwnerService, STORE_STATUS_CHANGED_EVENT } from '../services/restaurant-owner.service';
 import { useAuth } from '../context/AuthContext';
+import {
+  acceptanceSummary,
+  deliveryBasicsSummary,
+  krifooAcceptanceFrom,
+  krifooAcceptanceIssues,
+  websiteStatus,
+  zoneSummary,
+} from '../utils/settingsSummary';
+import { deliveryHoursSummary, toHoursDays } from '../utils/deliveryHours';
 import { useToast } from '../context/ToastContext';
 import {
   Store,
-  Settings2,
   Truck,
+  MapPinned,
+  CalendarClock,
+  Wallet,
   Clock,
   Printer,
   Bell,
@@ -61,14 +72,14 @@ export default function RestaurantSettingsScreen() {
     isActive: true,
     type: 'food_delivery_and_dining',
     stripeStatus: 'pending',
-    hasExternalWebsite: false,
   });
+  /** Full profile, used for the one-line summaries under each setting */
+  const [profile, setProfile] = useState<any>(null);
+  const [timings, setTimings] = useState<any>(null);
 
   const [togglingActive, setTogglingActive] = useState(false);
   const [offlineConfirmVisible, setOfflineConfirmVisible] = useState(false);
   const [logoutModalVisible, setLogoutModalVisible] = useState(false);
-  const [deleteAccountModalVisible, setDeleteAccountModalVisible] = useState(false);
-  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const loadedOnce = useRef(false);
 
   /* ── Data ─────────────────────────────────────────────────────────────── */
@@ -76,17 +87,21 @@ export default function RestaurantSettingsScreen() {
   const loadStoreSummary = useCallback(async () => {
     if (!loadedOnce.current) setLoading(true);
     try {
-      const res = await restaurantOwnerService.getRestaurantProfile();
+      const [res, timingRes] = await Promise.all([
+        restaurantOwnerService.getRestaurantProfile(),
+        restaurantOwnerService.getRestaurantTimings().catch(() => null),
+      ]);
+      if (timingRes?.success && timingRes.data) setTimings(timingRes.data);
       if (res.success && res.data) {
         const r = res.data;
         if (r._id) setRestaurantId(r._id);
+        setProfile(r);
         setStore({
           name: r.restaurantName || 'My Store',
           city: r.address?.city || '',
           isActive: r.isActive ?? true,
           type: r.restaurantType || 'food_delivery_and_dining',
           stripeStatus: r.stripeAccountStatus || 'pending',
-          hasExternalWebsite: Boolean(r.externalWebsiteSettings?.domain),
         });
         loadedOnce.current = true;
       }
@@ -136,30 +151,6 @@ export default function RestaurantSettingsScreen() {
     else setOfflineConfirmVisible(true); // taking the store offline is disruptive — confirm first
   };
 
-  const handleDeleteAccountConfirm = async () => {
-    if (isDeletingAccount) return;
-    setIsDeletingAccount(true);
-    try {
-      const res = await restaurantOwnerService.deleteAccount();
-      if (res.success) {
-        setDeleteAccountModalVisible(false);
-        await logout();
-        showToast({
-          title: 'Account deleted',
-          message: 'Your store account and data have been permanently deleted.',
-          type: 'success',
-        });
-        router.replace('/login');
-      } else {
-        showToast({ title: 'Delete failed', message: res.message || 'Please contact support.', type: 'error' });
-      }
-    } catch (e: any) {
-      showToast({ title: 'Delete failed', message: e?.message || 'Could not reach the server.', type: 'error' });
-    } finally {
-      setIsDeletingAccount(false);
-    }
-  };
-
   const handleLogoutConfirm = async () => {
     setLogoutModalVisible(false);
     await logout();
@@ -170,68 +161,114 @@ export default function RestaurantSettingsScreen() {
 
   const payout = payoutStatus(store.stripeStatus);
 
+  const acceptance = krifooAcceptanceFrom(profile);
+  const acceptanceProblem = Object.keys(krifooAcceptanceIssues(acceptance)).length > 0;
+  const site = websiteStatus(profile);
+
   const sections: SettingsSectionData[] = useMemo(
     () => [
       {
         key: 'store',
-        title: 'Store & online channels',
+        title: 'Your store',
         items: [
           {
             key: 'profile',
             title: 'Store profile',
-            subtitle: 'Name, contact details, address and notifications',
+            subtitle: 'Name, business type, contact, address and account deletion',
             icon: Store,
             color: '#16A34A',
             bg: '#F0FDF4',
-            keywords: 'restaurant identity logo phone email',
+            keywords: 'restaurant identity logo phone email address notifications business type delete account close',
             onPress: () => router.push('/store-profile'),
-          },
-          {
-            key: 'website',
-            title: 'Website Delivery settings',
-            subtitle: 'Custom your website delivery rules and delivery fees',
-            icon: Globe,
-            color: '#4F46E5',
-            bg: '#EEF2FF',
-            badge: store.hasExternalWebsite ? { label: 'CONNECTED', tone: 'success' } : { label: 'NOT SET UP', tone: 'neutral' },
-            keywords: 'external domain brand',
-            onPress: () => router.push({ pathname: '/external-website-settings', params: { restaurantId } }),
-          },
-        ],
-      },
-      {
-        key: 'operations',
-        title: 'Operations & delivery',
-        items: [
-          {
-            key: 'acceptance',
-            title: 'Order acceptance',
-            subtitle: 'Online orders, table bookings, cash on delivery, auto-approve',
-            icon: Settings2,
-            color: '#D97706',
-            bg: '#FEF3C7',
-            keywords: 'cod payment pickup dining booking',
-            onPress: () => router.push('/operation-settings'),
-          },
-          {
-            key: 'delivery',
-            title: 'Delivery settings',
-            subtitle: 'Free delivery radius, per-mile charge and handling fee',
-            icon: Truck,
-            color: '#CA8A04',
-            bg: '#FEF9C3',
-            keywords: 'distance miles radius fee',
-            onPress: () => router.push('/delivery-settings'),
           },
           {
             key: 'timings',
             title: 'Opening hours',
-            subtitle: 'Weekly opening times and delivery hours',
+            subtitle: 'When your store is open',
             icon: Clock,
             color: '#9333EA',
             bg: '#F3E8FF',
-            keywords: 'timings schedule open close',
+            keywords: 'timings schedule open close delivery hours',
             onPress: () => router.push('/operational-timings'),
+          },
+        ],
+      },
+      {
+        key: 'krifoo',
+        title: 'Krifoo app orders',
+        description: 'How customers order from you in the Krifoo app.',
+        items: [
+          {
+            key: 'acceptance',
+            title: 'Ordering & payments',
+            subtitle: profile ? acceptanceSummary(acceptance) : 'Delivery, pickup, card, cash, table bookings',
+            icon: Wallet,
+            color: '#D97706',
+            bg: '#FEF3C7',
+            badge: acceptanceProblem ? { label: 'CHECK', tone: 'warning' } : undefined,
+            keywords: 'order acceptance cod cash card payment pickup collection dining booking auto approve',
+            onPress: () => router.push('/operation-settings'),
+          },
+          {
+            key: 'delivery-zones',
+            title: 'Delivery area',
+            subtitle: profile ? zoneSummary(profile) : 'Distance and postcodes you deliver to',
+            icon: MapPinned,
+            color: '#0D9488',
+            bg: '#CCFBF1',
+            keywords: 'delivery zones postcode postal area radius zone distance miles',
+            onPress: () => router.push('/delivery-zones'),
+          },
+          {
+            key: 'delivery-hours',
+            title: 'Delivery hours',
+            subtitle: timings
+              ? deliveryHoursSummary(timings.hasCustomDeliveryTimings === true, toHoursDays(timings.deliveryTimings))
+              : 'When app customers can get delivery',
+            icon: CalendarClock,
+            color: '#2563EB',
+            bg: '#DBEAFE',
+            keywords: 'delivery hours times schedule window krifoo app',
+            onPress: () => router.push({ pathname: '/delivery-hours', params: { channel: 'krifoo' } }),
+          },
+          {
+            key: 'delivery',
+            title: 'Delivery time & charges',
+            subtitle: profile ? deliveryBasicsSummary(profile) : 'Delivery estimate, minimum order and what customers pay',
+            icon: Truck,
+            color: '#CA8A04',
+            bg: '#FEF9C3',
+            keywords: 'delivery settings fee charge minimum order time estimate',
+            onPress: () => router.push('/delivery-settings'),
+          },
+        ],
+      },
+      {
+        key: 'website',
+        title: 'Your website',
+        items: [
+          {
+            key: 'website',
+            title: 'Website',
+            subtitle: 'Publish, ordering, payments and delivery fees',
+            icon: Globe,
+            color: '#4F46E5',
+            bg: '#EEF2FF',
+            badge: profile ? site : undefined,
+            keywords: 'external website domain brand delivery fees',
+            onPress: () => router.push({ pathname: '/external-website-settings', params: { restaurantId } }),
+          },
+          {
+            key: 'website-delivery-hours',
+            title: 'Website delivery hours',
+            subtitle: timings
+              ? deliveryHoursSummary(timings.hasCustomExternalDeliveryTimings === true, toHoursDays(timings.externalDeliveryTimings))
+              : 'When website customers can get delivery',
+            icon: CalendarClock,
+            color: '#4F46E5',
+            bg: '#EEF2FF',
+            keywords: 'website delivery hours times schedule window external',
+            onPress: () => router.push({ pathname: '/delivery-hours', params: { channel: 'website' } }),
           },
         ],
       },
@@ -304,7 +341,8 @@ export default function RestaurantSettingsScreen() {
         ],
       },
     ],
-    [router, restaurantId, store.hasExternalWebsite, payout.label, payout.tone]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [router, restaurantId, profile, timings, payout.label, payout.tone]
   );
 
   const visible = filterSections(sections, query);
@@ -339,11 +377,6 @@ export default function RestaurantSettingsScreen() {
               {/* Store hero with the online / offline switch */}
               {!searching && (
                 <View style={[ss.hero, isTablet && ss.heroTablet]}>
-                  <View style={[ss.heroAvatar, { backgroundColor: Colors.primaryLight }]}>
-                    <Text style={[ss.heroAvatarText, { color: Colors.primary }]}>
-                      {store.name.trim().charAt(0).toUpperCase() || 'S'}
-                    </Text>
-                  </View>
                   <View style={ss.heroBody}>
                     <Text style={ss.heroTitle} numberOfLines={1}>
                       {store.name}
@@ -391,8 +424,6 @@ export default function RestaurantSettingsScreen() {
                   <DangerZone
                     signOutLabel="Log out"
                     onSignOut={() => setLogoutModalVisible(true)}
-                    deleteSubtitle="Permanently removes your store, menu, order history and account."
-                    onDelete={() => setDeleteAccountModalVisible(true)}
                   />
                   <Text style={ss.version}>Krifoo Store Portal</Text>
                 </>
@@ -414,17 +445,6 @@ export default function RestaurantSettingsScreen() {
           applyStoreActive(false);
         }}
         onClose={() => setOfflineConfirmVisible(false)}
-      />
-
-      <ConfirmModal
-        visible={deleteAccountModalVisible}
-        title="Delete your store account?"
-        message="This permanently erases your store profile, menu items, order history and account data. This can’t be undone."
-        confirmText={isDeletingAccount ? 'Deleting…' : 'Delete account'}
-        cancelText="Cancel"
-        isDestructive
-        onConfirm={handleDeleteAccountConfirm}
-        onClose={() => !isDeletingAccount && setDeleteAccountModalVisible(false)}
       />
 
       <ConfirmModal

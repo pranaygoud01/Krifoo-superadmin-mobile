@@ -399,10 +399,12 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
     });
   }, [menuItems, searchQuery, selectedCategory]);
 
-  // Delivery uses the item's normal (online) price; collection / eat-in prices only apply in store.
+  // Same channel prices as the backend: delivery / collection / eat-in price when set, else the base price.
   const getItemBasePrice = (item: MenuItem, channelType: PosChannel): number => {
     let p = Number(item.price ?? item.basePrice ?? 0);
-    if (channelType === 'takeaway' && item.collectionPrice != null && !isNaN(Number(item.collectionPrice))) {
+    if (channelType === 'delivery' && item.deliveryPrice != null && !isNaN(Number(item.deliveryPrice))) {
+      p = Number(item.deliveryPrice);
+    } else if (channelType === 'takeaway' && item.collectionPrice != null && !isNaN(Number(item.collectionPrice))) {
       p = Number(item.collectionPrice);
     } else if (channelType === 'dine_in' && item.eatInPrice != null && !isNaN(Number(item.eatInPrice))) {
       p = Number(item.eatInPrice);
@@ -415,15 +417,16 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
     let base = getItemBasePrice(e.item, ch);
     const wv: any = e.selectedWeightVariant;
     if (wv) {
-      if (ch === 'takeaway' && wv.collectionPrice != null && !isNaN(Number(wv.collectionPrice))) base = Number(wv.collectionPrice);
+      if (ch === 'delivery' && wv.deliveryPrice != null && !isNaN(Number(wv.deliveryPrice))) base = Number(wv.deliveryPrice);
+      else if (ch === 'takeaway' && wv.collectionPrice != null && !isNaN(Number(wv.collectionPrice))) base = Number(wv.collectionPrice);
       else if (ch === 'dine_in' && wv.eatInPrice != null && !isNaN(Number(wv.eatInPrice))) base = Number(wv.eatInPrice);
       else base = Number(wv.price || 0);
     }
+    // The item discount applies to the dish price only; options and add-ons are added at full price
+    if (e.item.discountPercentage && e.item.discountPercentage > 0) base = base * (1 - e.item.discountPercentage / 100);
     const variantsAdd = (e.selectedVariants || []).reduce((sum, v) => sum + Number(v.additionalPrice || 0), 0);
     const addonsAdd = (e.selectedAddons || []).reduce((sum, a) => sum + Number(a.price || 0), 0);
-    let total = base + variantsAdd + addonsAdd;
-    if (e.item.discountPercentage && e.item.discountPercentage > 0) total = total * (1 - e.item.discountPercentage / 100);
-    return Math.max(0, total);
+    return Math.max(0, base + variantsAdd + addonsAdd);
   };
 
   const hasCustomizations = (item: MenuItem): boolean => {
@@ -516,7 +519,9 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
     if (!customizingItem) return 0;
     let base = getItemBasePrice(customizingItem, channel);
     if (customSelectedWeightVariant) {
-      if (channel === 'takeaway' && customSelectedWeightVariant.collectionPrice != null && !isNaN(Number(customSelectedWeightVariant.collectionPrice))) {
+      if (channel === 'delivery' && customSelectedWeightVariant.deliveryPrice != null && !isNaN(Number(customSelectedWeightVariant.deliveryPrice))) {
+        base = Number(customSelectedWeightVariant.deliveryPrice);
+      } else if (channel === 'takeaway' && customSelectedWeightVariant.collectionPrice != null && !isNaN(Number(customSelectedWeightVariant.collectionPrice))) {
         base = Number(customSelectedWeightVariant.collectionPrice);
       } else if (channel === 'dine_in' && customSelectedWeightVariant.eatInPrice != null && !isNaN(Number(customSelectedWeightVariant.eatInPrice))) {
         base = Number(customSelectedWeightVariant.eatInPrice);
@@ -547,11 +552,11 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
       });
     }
 
-    let totalUnit = base + variantsAdd + addonsAdd;
+    // The item discount applies to the dish price only; options and add-ons are added at full price
     if (customizingItem.discountPercentage && customizingItem.discountPercentage > 0) {
-      totalUnit = totalUnit * (1 - customizingItem.discountPercentage / 100);
+      base = base * (1 - customizingItem.discountPercentage / 100);
     }
-    return Math.max(0, totalUnit);
+    return Math.max(0, base + variantsAdd + addonsAdd);
   }, [customizingItem, channel, customSelectedWeightVariant, customSelectedVariants, customSelectedAddons]);
 
   const handleConfirmCustomization = () => {
@@ -777,6 +782,104 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
     return sum + e.unitPrice * e.quantity;
   }, 0);
 
+  /** Order lines as the backend expects them (ids only; the server prices them). */
+  const buildItemsPayload = () =>
+    cartEntries.map((e) => ({
+      menuItemId: e.item._id || (e.item as any).id,
+      quantity: e.quantity,
+      selectedWeightVariant: e.selectedWeightVariant,
+      selectedVariants: (e.selectedVariants || []).map((v) => ({ groupId: v.groupId, variantId: v.variantId })),
+      selectedAddons: (e.selectedAddons || []).map((a) => ({ groupId: a.groupId, addonId: a.addonId })),
+      instructions: e.instructions || '',
+    }));
+
+  const buildDeliveryAddressPayload = () =>
+    channel === 'delivery' && deliveryAddress
+      ? {
+          deliveryAddress: {
+            fullAddress: [doorNumber.trim(), deliveryAddress.label].filter(Boolean).join(', '),
+            addressLine1: [doorNumber.trim(), deliveryAddress.line1].filter(Boolean).join(', '),
+            city: deliveryAddress.city || '',
+            postalCode: deliveryAddress.postalCode || '',
+            landmark: '',
+            coordinates: { type: 'Point', coordinates: [deliveryAddress.lon, deliveryAddress.lat] },
+          },
+        }
+      : {};
+
+  // Server price for the ticket (handling charge, delivery fee, discounts) — what the order will cost.
+  // Refreshed shortly after the ticket changes; the local subtotal shows until it arrives.
+  const [quote, setQuote] = useState<{ totalAmount: number; deliveryFee: number; handlingCharge: number; onlinePaymentFee: number } | null>(null);
+  const [quoteError, setQuoteError] = useState<string | null>(null);
+  const [quoting, setQuoting] = useState(false);
+  const quoteKey = JSON.stringify([
+    channel,
+    paymentType,
+    deliveryAddress?.lat,
+    deliveryAddress?.lon,
+    deliveryAddress?.postalCode,
+    cartEntries.map((e) => [e.item._id, e.quantity, e.selectedWeightVariant?.variantId, e.selectedVariants, e.selectedAddons]),
+  ]);
+  useEffect(() => {
+    if (cartEntries.length === 0 || (channel === 'delivery' && !deliveryAddress)) {
+      setQuote(null);
+      setQuoteError(null);
+      return;
+    }
+    let cancelled = false;
+    setQuoting(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await orderService.quoteOrder({
+          cartType: 'foodCart',
+          orderType: channel,
+          channel: 'cash',
+          paymentType,
+          phoneNumber: '7000000001',
+          customerName: customerName.trim() || 'Counter Customer',
+          customerEmail: 'pos-counter@krifoo.co.uk',
+          items: buildItemsPayload(),
+          ...buildDeliveryAddressPayload(),
+        });
+        if (cancelled) return;
+        if (res.success && res.data?.pricing) {
+          setQuote(res.data.pricing);
+          setQuoteError(null);
+        } else {
+          setQuote(null);
+          setQuoteError(res.message || null);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setQuote(null);
+          setQuoteError(err?.message || null);
+        }
+      } finally {
+        if (!cancelled) setQuoting(false);
+      }
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // quoteKey captures everything that changes the price
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quoteKey]);
+
+  /** What the order will cost: the server quote when it has arrived, else the item subtotal. */
+  const displayTotal = quote ? Number(quote.totalAmount) : subtotal;
+  const totalNote = quote
+    ? [
+        quote.deliveryFee > 0 ? `delivery £${Number(quote.deliveryFee).toFixed(2)}` : null,
+        quote.handlingCharge > 0 ? `handling £${Number(quote.handlingCharge).toFixed(2)}` : null,
+        quote.onlinePaymentFee > 0 ? `card fee £${Number(quote.onlinePaymentFee).toFixed(2)}` : null,
+      ].filter(Boolean).join(' · ')
+    : quoting
+      ? 'checking price…'
+      : channel === 'delivery'
+        ? '+ delivery fee'
+        : '';
+
   const handleSubmit = async () => {
     if (cartEntries.length === 0) {
       setErrorMsg('Please select at least 1 menu item to create an order.');
@@ -841,18 +944,7 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
         orderType: channel,
         phoneNumber: finalPhone,
         customerName: customerName.trim() || (channel === 'dine_in' ? `Table ${tableNumber || 'Guest'}` : 'Counter Customer'),
-        ...(channel === 'delivery' && deliveryAddress
-          ? {
-              deliveryAddress: {
-                fullAddress: [doorNumber.trim(), deliveryAddress.label].filter(Boolean).join(', '),
-                addressLine1: [doorNumber.trim(), deliveryAddress.line1].filter(Boolean).join(', '),
-                city: deliveryAddress.city || '',
-                postalCode: deliveryAddress.postalCode || '',
-                landmark: '',
-                coordinates: { type: 'Point', coordinates: [deliveryAddress.lon, deliveryAddress.lat] },
-              },
-            }
-          : {}),
+        ...buildDeliveryAddressPayload(),
         customerEmail: 'pos-counter@krifoo.co.uk',
         notes: [
           channel === 'dine_in' && tableNumber ? `Table: ${tableNumber}` : null,
@@ -862,20 +954,7 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
           .join(' • '),
         paymentType: paymentType,
         ...(tableSessionId ? { tableSessionId } : {}),
-        items: cartEntries.map((e) => ({
-          menuItemId: e.item._id || (e.item as any).id,
-          quantity: e.quantity,
-          selectedWeightVariant: e.selectedWeightVariant,
-          selectedVariants: (e.selectedVariants || []).map((v) => ({
-            groupId: v.groupId,
-            variantId: v.variantId,
-          })),
-          selectedAddons: (e.selectedAddons || []).map((a) => ({
-            groupId: a.groupId,
-            addonId: a.addonId,
-          })),
-          instructions: e.instructions || '',
-        })),
+        items: buildItemsPayload(),
       };
 
       const res = await orderService.createManualOrder(orderPayload);
@@ -1263,7 +1342,7 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
                     <Text style={styles.mobileFloatingCount}>
                       {totalItemCount} {totalItemCount === 1 ? 'item' : 'items'} in ticket
                     </Text>
-                    <Text style={styles.mobileFloatingTotal}>£{subtotal.toFixed(2)}</Text>
+                    <Text style={styles.mobileFloatingTotal}>£{displayTotal.toFixed(2)}</Text>
                   </View>
                   <TouchableOpacity
                     style={[
@@ -1637,9 +1716,14 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
                   </View>
                 </TouchableOpacity>
 
+
                 {Boolean(errorMsg) ? (
                   <View style={styles.ctError}>
                     <Text style={styles.ctErrorText}>{errorMsg}</Text>
+                  </View>
+                ) : quoteError && cartEntries.length > 0 ? (
+                  <View style={styles.ctError}>
+                    <Text style={styles.ctErrorText}>{quoteError}</Text>
                   </View>
                 ) : null}
 
@@ -1648,10 +1732,10 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
                     <Text style={styles.ctTotalLabel}>Total</Text>
                     <Text style={styles.ctTotalSub}>
                       {totalItemCount} {totalItemCount === 1 ? 'item' : 'items'} · {paymentType === 'cash' ? 'Cash' : 'Card'}
-                      {channel === 'delivery' ? ' · + delivery fee' : ''}
+                      {totalNote ? ` · ${totalNote}` : ''}
                     </Text>
                   </View>
-                  <Text style={styles.ctTotalValue}>£{subtotal.toFixed(2)}</Text>
+                  <Text style={styles.ctTotalValue}>£{displayTotal.toFixed(2)}</Text>
                 </View>
 
                 <TouchableOpacity
@@ -1675,7 +1759,7 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
                     <>
                       <Check size={19} color="#FFFFFF" strokeWidth={2.8} />
                       <Text style={styles.ctPlaceText}>
-                        {cartEntries.length === 0 ? 'Add items to place order' : `Place order · £${subtotal.toFixed(2)}`}
+                        {cartEntries.length === 0 ? 'Add items to place order' : `Place order · £${displayTotal.toFixed(2)}`}
                       </Text>
                     </>
                   )}
@@ -1781,7 +1865,7 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
                   <Text style={styles.pcTotalLabel}>
                     Total · {totalItemCount} {totalItemCount === 1 ? 'item' : 'items'}
                   </Text>
-                  <Text style={styles.pcTotalValue}>£{subtotal.toFixed(2)}</Text>
+                  <Text style={styles.pcTotalValue}>£{displayTotal.toFixed(2)}</Text>
                 </View>
               </View>
 
@@ -1799,7 +1883,7 @@ export const CreateOrderModal: React.FC<CreateOrderModalProps> = ({
                   activeOpacity={0.85}
                 >
                   <Check size={18} color="#FFFFFF" strokeWidth={2.8} />
-                  <Text style={styles.pcConfirmText}>Place order · £{subtotal.toFixed(2)}</Text>
+                  <Text style={styles.pcConfirmText}>Place order · £{displayTotal.toFixed(2)}</Text>
                 </TouchableOpacity>
               </View>
             </View>

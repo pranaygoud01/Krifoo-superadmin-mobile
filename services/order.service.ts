@@ -315,6 +315,24 @@ export const orderService = {
   },
 
   /**
+   * Price a ticket without placing it (same rules and totals as placing it).
+   * Calls POST /api/orders/quote
+   */
+  async quoteOrder(orderData: any): Promise<{
+    success: boolean;
+    data?: {
+      pricing: { subtotal: number; deliveryFee: number; handlingCharge: number; onlinePaymentFee: number; discountAmount: number; totalAmount: number };
+      deliveryDistance?: number | null;
+    };
+    message?: string;
+  }> {
+    return apiRequest('/api/orders/quote', {
+      method: 'POST',
+      body: orderData,
+    });
+  },
+
+  /**
    * Place manual POS / cash order.
    * Calls POST /api/orders/place-cash-order
    */

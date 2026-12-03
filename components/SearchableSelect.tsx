@@ -54,6 +54,8 @@ interface Props {
     maxNameLength?: number;
   };
   error?: boolean;
+  /** false hides the search box (for short lists). Default true. */
+  searchable?: boolean;
 }
 
 export function SearchableSelect({
@@ -68,6 +70,7 @@ export function SearchableSelect({
   footerAction,
   create,
   error,
+  searchable = true,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -155,7 +158,7 @@ export function SearchableSelect({
         activeOpacity={0.75}
         accessibilityRole="button"
         accessibilityLabel={`${title}: ${selected ? selected.label : 'not selected'}`}
-        accessibilityHint="Opens a searchable list"
+        accessibilityHint={searchable ? 'Opens a searchable list' : 'Opens a list'}
       >
         <Text style={[styles.triggerText, !selected && styles.placeholder]} numberOfLines={1}>
           {selected ? selected.label : value || placeholder}
@@ -248,6 +251,7 @@ export function SearchableSelect({
               </ScrollView>
             ) : (
               <>
+            {searchable ? (
             <View style={styles.search}>
               <Search size={16} color="#94A3B8" />
               <TextInput
@@ -268,6 +272,7 @@ export function SearchableSelect({
                 </TouchableOpacity>
               ) : null}
             </View>
+            ) : null}
 
             <FlatList
               data={filtered}

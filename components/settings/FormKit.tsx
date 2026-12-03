@@ -562,8 +562,9 @@ export function SaveBar({
     <View style={[styles.saveBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>
       <View style={[styles.frame, styles.saveBarInner]}>
         <View style={styles.flex}>
-          <Text style={styles.saveBarTitle}>
-            {errorCount ? `${errorCount} field${errorCount === 1 ? '' : 's'} to fix` : 'Unsaved changes'}
+          {/* Short on phones so it never wraps beside the two buttons (large text sizes included) */}
+          <Text style={styles.saveBarTitle} numberOfLines={1}>
+            {errorCount ? `${errorCount} to fix` : isTablet ? 'Unsaved changes' : 'Unsaved'}
           </Text>
           {isTablet ? <Text style={styles.saveBarSub}>Save to apply your changes.</Text> : null}
         </View>

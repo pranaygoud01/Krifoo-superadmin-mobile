@@ -6,7 +6,6 @@ import {
   ScrollView,
   TouchableOpacity,
   KeyboardAvoidingView,
-  Platform,
 } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 import { ScreenHeader } from '../components/ScreenHeader';
@@ -15,7 +14,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { restaurantService } from '../services/restaurant.service';
 import { restaurantOwnerService } from '../services/restaurant-owner.service';
-import { Globe, Truck, Plus, Trash2, Calculator, Info } from 'lucide-react-native';
+import { Globe, Truck, Plus, Trash2, Calculator, Info, ShoppingBag, CircleAlert } from 'lucide-react-native';
 import { RestaurantPicker } from '../components/settings/RestaurantPicker';
 import { ExternalDistanceTier, Restaurant } from '../types';
 import {
@@ -40,12 +39,21 @@ import {
   useUnsavedChangesGuard,
 } from '../components/settings/FormKit';
 import { KEYBOARD_BEHAVIOR } from '../utils/keyboard';
+import {
+  WebsiteAcceptance,
+  websiteAcceptanceFrom,
+  websiteAcceptanceIssues,
+  websiteAcceptancePayload,
+} from '../utils/settingsSummary';
 
 /**
  * Delivery for orders placed on a restaurant's own website.
  * Owner:       GET /api/restaurants/me,              PUT /api/restaurants/settings
  * Super admin: GET /api/admin/restaurants/:id,       PUT /api/admin/restaurants/:id
- * Payload: { externalWebsiteSettings: { isPublished }, externalDeliverySettings: {...} }.
+ * Payload: { externalWebsiteSettings: { isPublished }, externalDeliverySettings: {...},
+ *            externalAcceptsDelivery, externalAcceptsPickup, externalPaymentSettings: {...} }.
+ * Website delivery/pickup on-off are top-level fields (checkout reads those); the payment methods
+ * live in externalPaymentSettings. With custom fees off, Krifoo's standard charge tiers apply.
  * Only `isPublished` is sent for the website, so brand/domain/colours stored elsewhere are never overwritten.
  */
 
@@ -53,6 +61,7 @@ type ChargeType = 'tiered' | 'fixed' | 'per_mile';
 
 type Form = {
   isPublished: boolean;
+  web: WebsiteAcceptance;
   enabled: boolean;
   deliveryChargeType: ChargeType;
   maxDeliveryRadius: string;
@@ -77,6 +86,7 @@ const toForm = (r: Restaurant | any): Form => {
   const ds = r?.externalDeliverySettings || {};
   return {
     isPublished: r?.externalWebsiteSettings?.isPublished === true,
+    web: websiteAcceptanceFrom(r),
     enabled: ds.enabled === true,
     deliveryChargeType: (ds.deliveryChargeType as ChargeType) || 'tiered',
     maxDeliveryRadius: num(ds.maxDeliveryRadius, 8),
@@ -95,10 +105,13 @@ const toForm = (r: Restaurant | any): Form => {
   };
 };
 
-type Errors = Partial<Record<keyof Form, string>>;
+type Errors = Partial<Record<keyof Form | 'webDelivery' | 'webPickup', string>>;
 
 function validate(f: Form): Errors {
   const e: Errors = {};
+  const pay = websiteAcceptanceIssues(f.web);
+  if (pay.delivery) e.webDelivery = pay.delivery;
+  if (pay.pickup) e.webPickup = pay.pickup;
   if (!f.enabled) return e;
   e.maxDeliveryRadius = numberError(f.maxDeliveryRadius, 0.5, 100);
   e.freeDeliveryOver = numberError(f.freeDeliveryOver, 0, 10000, { optional: true });
@@ -112,7 +125,7 @@ function validate(f: Form): Errors {
     }
   }
   if (f.deliveryChargeType === 'tiered' && f.distanceTiers.length === 0) e.distanceTiers = 'Add at least one distance band.';
-  (Object.keys(e) as (keyof Form)[]).forEach((k) => e[k] === undefined && delete e[k]);
+  (Object.keys(e) as (keyof Errors)[]).forEach((k) => e[k] === undefined && delete e[k]);
   return e;
 }
 
@@ -152,6 +165,7 @@ export default function ExternalWebsiteSettingsScreen() {
   useUnsavedChangesGuard(dirty);
   const errors = useMemo(() => validate(form), [form]);
   const errorCount = Object.keys(errors).length;
+  const feeErrorCount = Object.keys(errors).filter((k) => k !== 'webDelivery' && k !== 'webPickup').length;
 
   const apply = (r: Restaurant) => {
     const f = toForm(r);
@@ -215,6 +229,7 @@ export default function ExternalWebsiteSettingsScreen() {
 
   const set = <K extends keyof Form>(key: K, value: Form[K]) => setForm((prev) => ({ ...prev, [key]: value }));
   const setStr = (key: keyof Form) => (v: string) => set(key, v as any);
+  const setWeb = (key: keyof WebsiteAcceptance) => (v: boolean) => setForm((prev) => ({ ...prev, web: { ...prev.web, [key]: v } }));
 
   const addTier = () => {
     const d = Number(tierDraft.distance);
@@ -234,6 +249,7 @@ export default function ExternalWebsiteSettingsScreen() {
     }
     const payload = {
       externalWebsiteSettings: { isPublished: form.isPublished },
+      ...websiteAcceptancePayload(form.web),
       externalDeliverySettings: {
         enabled: form.enabled,
         deliveryChargeType: form.deliveryChargeType,
@@ -254,7 +270,7 @@ export default function ExternalWebsiteSettingsScreen() {
       if (res.success) {
         if (res.data) apply(res.data);
         else setSaved(form);
-        showToast({ title: 'Saved', message: 'Website delivery settings updated.', type: 'success' });
+        showToast({ title: 'Saved', message: 'Website settings updated.', type: 'success' });
       } else {
         showToast({ title: 'Save failed', message: res.message || 'Could not save settings.', type: 'error' });
       }
@@ -274,17 +290,17 @@ export default function ExternalWebsiteSettingsScreen() {
   const lastTier = form.distanceTiers[form.distanceTiers.length - 1];
 
   const examples = useMemo(() => {
-    if (!form.enabled || errorCount) return [];
+    if (!form.enabled || feeErrorCount) return [];
     const pts = Array.from(new Set([1, Math.round(maxR / 2), maxR].filter((d) => d > 0))).sort((a, b) => a - b);
     return pts.map((d) => ({ d, fee: feeFor(form, d) }));
-  }, [form, errorCount, maxR]);
+  }, [form, feeErrorCount, maxR]);
 
 
   /* ── Render ───────────────────────────────────────────────────────────── */
 
   return (
     <KeyboardAvoidingView style={formStyles.screen} behavior={KEYBOARD_BEHAVIOR}>
-      <ScreenHeader title="Website delivery" subtitle="Delivery for orders from your own website" />
+      <ScreenHeader title="Website" subtitle="Orders from your own website" />
 
       {loading ? (
         <LoadingState label="Loading website settings…" />
@@ -315,13 +331,55 @@ export default function ExternalWebsiteSettingsScreen() {
                 onChange={(v) => set('isPublished', v)}
                 last
               />
+              {!siteDomain && (
+                <View style={{ marginTop: 12 }}>
+                  <Notice tone="info" icon={Info}>
+                    No web address is connected yet. Contact Krifoo support to connect your domain.
+                  </Notice>
+                </View>
+              )}
+            </FormSection>
+
+            {/* Ordering & payments on the website */}
+            <FormSection icon={ShoppingBag} title="Ordering & payments" description="What website customers can order, and how they pay.">
+              <ToggleRow
+                title="Delivery"
+                description={form.web.acceptsDelivery ? 'Website customers can choose delivery.' : 'Delivery is hidden on your website.'}
+                value={form.web.acceptsDelivery}
+                onChange={setWeb('acceptsDelivery')}
+              />
+              {form.web.acceptsDelivery && (
+                <View style={styles.nested}>
+                  <ToggleRow title="Card" description="Paid online at checkout." value={form.web.acceptsOnlineDelivery} onChange={setWeb('acceptsOnlineDelivery')} />
+                  <ToggleRow title="Cash on delivery" description="Paid to the driver at the door." value={form.web.acceptsCashOnDelivery} onChange={setWeb('acceptsCashOnDelivery')} last />
+                  {errors.webDelivery ? <Notice tone="danger" icon={CircleAlert}>{errors.webDelivery}</Notice> : null}
+                </View>
+              )}
+              <ToggleRow
+                title="Pickup"
+                description={form.web.acceptsPickup ? 'Website customers can collect from your store.' : 'Pickup is hidden on your website.'}
+                value={form.web.acceptsPickup}
+                onChange={setWeb('acceptsPickup')}
+                last={!form.web.acceptsPickup}
+              />
+              {form.web.acceptsPickup && (
+                <View style={styles.nested}>
+                  <ToggleRow title="Card" description="Paid online before collecting." value={form.web.acceptsOnlinePickup} onChange={setWeb('acceptsOnlinePickup')} />
+                  <ToggleRow title="Pay at counter" description="Cash or card machine when they collect." value={form.web.acceptsPayAtCounter} onChange={setWeb('acceptsPayAtCounter')} last />
+                  {errors.webPickup ? <Notice tone="danger" icon={CircleAlert}>{errors.webPickup}</Notice> : null}
+                </View>
+              )}
             </FormSection>
 
             {/* Delivery */}
-            <FormSection icon={Truck} title="Website delivery fees" description="Use your own delivery fees for website orders.">
+            <FormSection icon={Truck} title="Website delivery fees" description="What website customers pay for delivery.">
               <ToggleRow
-                title="Custom delivery fees"
-                description={form.enabled ? 'The fees below apply to website orders.' : 'Your standard Krifoo delivery settings are used.'}
+                title="Set my own delivery fees"
+                description={
+                  form.enabled
+                    ? 'The fees below apply to website orders only.'
+                    : 'Off: website orders are charged Krifoo’s standard delivery charges, the same as the Krifoo app.'
+                }
                 value={form.enabled}
                 onChange={(v) => set('enabled', v)}
                 last={!form.enabled}
@@ -491,6 +549,7 @@ export default function ExternalWebsiteSettingsScreen() {
 
 const styles = StyleSheet.create({
   label: { fontSize: 13, fontWeight: '700', color: Colors.text, marginBottom: 8 },
+  nested: { marginLeft: 12, paddingLeft: 12, borderLeftWidth: 2, borderLeftColor: Colors.cardBorder, marginBottom: 4 },
   empty: { fontSize: 13, color: Colors.textSubtle, paddingVertical: 6 },
   footnote: { fontSize: 12, color: Colors.textSubtle, marginTop: 10 },
 

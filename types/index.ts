@@ -92,6 +92,7 @@ export interface Restaurant {
   cuisineTypes?: string[];
   commissionRate?: number;
   defaultDeliveryTime?: number;
+  restaurantType?: 'food_delivery_and_dining' | 'food_delivery' | 'groceries' | 'meat_poultry' | string;
   handlingChargesPercentage?: number;
   verificationStatus: VerificationStatus;
   verificationRemarks?: string;
@@ -106,11 +107,16 @@ export interface Restaurant {
     chargePerMile?: number;
     maxDeliveryRadius?: number;
     normalDeliveryDistance?: number;
-    slotOrderingDistance?: number;
+    /** Smallest items total accepted for delivery on the Krifoo app (0 = none) */
+    minOrderValue?: number;
   };
+  /** How delivery areas are decided; null = never saved (see delivery-zones.service) */
+  deliveryZoneMode?: 'RADIUS' | 'POSTCODE' | 'RADIUS_OR_POSTCODE' | 'RADIUS_AND_POSTCODE' | null;
+  allowedPostalCodes?: string[];
   externalDeliverySettings?: ExternalDeliverySettings;
   externalWebsiteSettings?: ExternalWebsiteSettings;
   externalPaymentSettings?: ExternalPaymentSettings;
+  /** Card payments on the Krifoo app (turned on when Stripe is connected) */
   acceptsOnlineOrders?: boolean;
   acceptsDelivery?: boolean;
   acceptsPickup?: boolean;
@@ -120,6 +126,9 @@ export interface Restaurant {
   acceptsOnlinePickup?: boolean;
   acceptsDining?: boolean;
   autoApproveOrders?: boolean;
+  /** Website delivery / pickup on or off (top-level fields, not inside externalPaymentSettings) */
+  externalAcceptsDelivery?: boolean;
+  externalAcceptsPickup?: boolean;
   createdAt?: string;
   updatedAt?: string;
 }
