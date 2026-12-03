@@ -40,6 +40,14 @@ export const categoryService = {
     return res;
   },
 
+  /** Saves one store type's category order (first to last). PUT /api/admin/categories/order */
+  async saveCategoryOrder(
+    storeType: 'food' | 'grocery' | 'meat_poultry',
+    orderedIds: string[]
+  ): Promise<{ success: boolean; message?: string }> {
+    return apiRequest('/api/admin/categories/order', { method: 'PUT', body: { storeType, orderedIds } });
+  },
+
   async deleteCategory(id: string): Promise<{
     success: boolean;
     message?: string;

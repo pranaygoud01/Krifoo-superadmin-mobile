@@ -260,6 +260,16 @@ export interface Category {
   imageUrl?: string;
   categoryType?: string;
   sortOrder?: number;
+  /** Menu items in this category, across all stores (super-admin list only) */
+  menuItemCount?: number;
+  /** Of those, how many customers can order right now */
+  availableItemCount?: number;
+  /** Stores with at least one item in this category */
+  storeCount?: number;
+  /** Items per store type, as the customer tabs group stores */
+  itemCountsByType?: { food: number; grocery: number; meat_poultry: number };
+  /** Position in each customer tab (0 = first); null = not arranged for that store type */
+  sortOrders?: { food?: number | null; grocery?: number | null; meat_poultry?: number | null };
 }
 
 export interface DeliveryChargeTier {

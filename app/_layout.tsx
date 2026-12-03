@@ -2,6 +2,7 @@ import 'expo-asset';
 import '@/constants/local-assets';
 import React from 'react';
 import { Stack } from 'expo-router';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import { AuthProvider } from '../context/AuthContext';
@@ -95,6 +96,8 @@ export default function RootLayout() {
   }
 
   return (
+    // Needed for drag gestures (e.g. Category order)
+    <GestureHandlerRootView style={{ flex: 1 }}>
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <FontSizeProvider>
         <AuthProvider>
@@ -153,6 +156,7 @@ export default function RootLayout() {
                 <Stack.Screen name="receipt-customization" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="external-website-settings" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="categories" options={{ animation: 'slide_from_right' }} />
+                <Stack.Screen name="category-order" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="delivery-charges" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="global-settings" options={{ animation: 'slide_from_right' }} />
                 <Stack.Screen name="add-edit-menu" options={{ animation: 'slide_from_right' }} />
@@ -162,5 +166,6 @@ export default function RootLayout() {
         </AuthProvider>
       </FontSizeProvider>
     </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }

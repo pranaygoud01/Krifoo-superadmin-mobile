@@ -16,6 +16,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { Image } from 'expo-image';
+import { useFocusEffect, useRouter } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { resolveMediaImageSource } from '../services/image.helper';
@@ -25,7 +26,7 @@ import { Colors } from '../constants/colors';
 import { categoryService } from '../services/category.service';
 import { useToast } from '../context/ToastContext';
 import { Category } from '../types';
-import { Plus, Search, Pencil, Trash2, Layers, X, ImagePlus, SearchX, ImageOff, EyeOff } from 'lucide-react-native';
+import { Plus, Search, Pencil, Trash2, Layers, X, ImagePlus, SearchX, ImageOff, EyeOff, Package, ArrowUpDown, Inbox, ListOrdered } from 'lucide-react-native';
 import {
   ErrorView,
   Field,
@@ -50,6 +51,19 @@ import { KEYBOARD_BEHAVIOR } from '../utils/keyboard';
 type CategoryType = 'both' | 'food' | 'grocery' | 'meat_poultry';
 type StatusFilter = 'all' | 'active' | 'inactive';
 type TypeFilter = 'any' | CategoryType;
+type SortBy = 'name' | 'items';
+const SORT_LABEL: Record<SortBy, string> = { name: 'A–Z', items: 'Most items' };
+const NEXT_SORT: Record<SortBy, SortBy> = { name: 'items', items: 'name' };
+
+const itemsLabel = (n: number) => `${n} item${n === 1 ? '' : 's'}`;
+/** "Used in 5 stores · 2 switched off", "Not used yet" */
+const usageLine = (c: Category) => {
+  const n = c.menuItemCount ?? 0;
+  if (!n) return 'Not used yet';
+  const off = n - (c.availableItemCount ?? n);
+  const stores = c.storeCount ?? 0;
+  return [`${stores} store${stores === 1 ? '' : 's'}`, off > 0 ? `${off} off` : null].filter(Boolean).join(' · ');
+};
 
 const TYPE_OPTIONS: { value: CategoryType; label: string }[] = [
   { value: 'both', label: 'All stores' },
@@ -101,6 +115,7 @@ async function appendImage(form: FormData, uri: string) {
 }
 
 export default function CategoriesScreen() {
+  const router = useRouter();
   const { showToast } = useToast();
   const { gutter, isTablet } = useFormLayout();
   const insets = useSafeAreaInsets();
@@ -114,6 +129,8 @@ export default function CategoriesScreen() {
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('any');
   const [needsImageOnly, setNeedsImageOnly] = useState(false);
+  const [unusedOnly, setUnusedOnly] = useState(false);
+  const [sortBy, setSortBy] = useState<SortBy>('name');
   /** Categories whose image failed to load (e.g. deleted Cloudinary files) */
   const [brokenImages, setBrokenImages] = useState<Set<string>>(() => new Set());
   const { width } = useWindowDimensions();
@@ -146,6 +163,15 @@ export default function CategoriesScreen() {
     fetchCategories();
   }, [fetchCategories]);
 
+  // Coming back from Category order: reload quietly so positions and counts are current
+  const shownOnce = React.useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      if (shownOnce.current) fetchCategories('refresh');
+      shownOnce.current = true;
+    }, [fetchCategories])
+  );
+
   const counts = useMemo(
     () => ({
       all: categories.length,
@@ -169,13 +195,17 @@ export default function CategoriesScreen() {
   }, [categories]);
   const needsImageCount = useMemo(() => categories.filter(needsImage).length, [categories, needsImage]);
 
+  const hasUsage = useMemo(() => categories.some((c) => c.menuItemCount !== undefined), [categories]);
+  const unusedCount = useMemo(() => categories.filter((c) => (c.menuItemCount ?? 0) === 0).length, [categories]);
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return categories.filter((c) => {
+    const list = categories.filter((c) => {
       if (status === 'active' && !c.isActive) return false;
       if (status === 'inactive' && c.isActive) return false;
       if (typeFilter !== 'any' && (c.categoryType || 'both') !== typeFilter) return false;
       if (needsImageOnly && !needsImage(c)) return false;
+      if (unusedOnly && (c.menuItemCount ?? 0) > 0) return false;
       if (!q) return true;
       return (
         c.categoryName?.toLowerCase().includes(q) ||
@@ -183,12 +213,22 @@ export default function CategoriesScreen() {
         TYPE_LABELS[c.categoryType || 'both']?.toLowerCase().includes(q)
       );
     });
-  }, [categories, query, status, typeFilter, needsImageOnly, needsImage]);
+    return sortBy === 'items'
+      ? [...list].sort((a, b) => (b.menuItemCount ?? 0) - (a.menuItemCount ?? 0) || (a.categoryName || '').localeCompare(b.categoryName || ''))
+      : list;
+  }, [categories, query, status, typeFilter, needsImageOnly, unusedOnly, sortBy, needsImage]);
 
   const upsertLocal = (cat: Category) =>
     setCategories((prev) => {
       const exists = prev.some((c) => c._id === cat._id);
-      const next = exists ? prev.map((c) => (c._id === cat._id ? cat : c)) : [...prev, cat];
+      // Saves don't return usage counts: keep the ones we have
+      const next = exists
+        ? prev.map((c) =>
+            c._id === cat._id
+              ? { ...cat, menuItemCount: cat.menuItemCount ?? c.menuItemCount, availableItemCount: cat.availableItemCount ?? c.availableItemCount, storeCount: cat.storeCount ?? c.storeCount }
+              : c
+          )
+        : [...prev, { menuItemCount: 0, availableItemCount: 0, storeCount: 0, ...cat }];
       return next.sort((a, b) => (a.categoryName || '').localeCompare(b.categoryName || ''));
     });
 
@@ -365,6 +405,15 @@ export default function CategoriesScreen() {
                 </View>
               )}
 
+              {item.menuItemCount !== undefined && (
+                <View
+                  style={[styles.badge, styles.badgeRight, item.menuItemCount ? styles.badgeCount : styles.badgeCountZero]}
+                  accessibilityLabel={`${itemsLabel(item.menuItemCount)} in this category`}
+                >
+                  <Package size={11} color={item.menuItemCount ? '#FFFFFF' : Colors.textMuted} />
+                  <Text style={[styles.badgeCountText, !item.menuItemCount && { color: Colors.textMuted }]}>{itemsLabel(item.menuItemCount)}</Text>
+                </View>
+              )}
               {!item.isActive && (
                 <View style={[styles.badge, styles.badgeLeft, styles.badgeHidden]}>
                   <EyeOff size={11} color="#FFFFFF" />
@@ -384,7 +433,7 @@ export default function CategoriesScreen() {
                 {item.categoryName}
               </Text>
               <Text style={styles.tileMeta} numberOfLines={1}>
-                {typeLabel}
+                {item.menuItemCount !== undefined ? `${typeLabel} · ${usageLine(item)}` : typeLabel}
               </Text>
             </View>
           </TouchableOpacity>
@@ -417,7 +466,7 @@ export default function CategoriesScreen() {
   };
 
   const emptyState = () => {
-    const searching = query.trim().length > 0 || status !== 'all' || typeFilter !== 'any' || needsImageOnly;
+    const searching = query.trim().length > 0 || status !== 'all' || typeFilter !== 'any' || needsImageOnly || unusedOnly;
     return (
       <View style={styles.empty}>
         <View style={styles.emptyIcon}>{searching ? <SearchX size={28} color={Colors.textSubtle} /> : <Layers size={28} color={Colors.primary} />}</View>
@@ -426,7 +475,7 @@ export default function CategoriesScreen() {
           {searching ? 'Try a different search or filter.' : 'Create categories so stores can organise their menus.'}
         </Text>
         {searching ? (
-          <PrimaryButton label="Clear filters" tone="secondary" onPress={() => { setQuery(''); setStatus('all'); setTypeFilter('any'); setNeedsImageOnly(false); }} style={{ marginTop: 16 }} />
+          <PrimaryButton label="Clear filters" tone="secondary" onPress={() => { setQuery(''); setStatus('all'); setTypeFilter('any'); setNeedsImageOnly(false); setUnusedOnly(false); }} style={{ marginTop: 16 }} />
         ) : (
           <PrimaryButton label="Add category" icon={Plus} onPress={openAdd} style={{ marginTop: 16 }} />
         )}
@@ -442,10 +491,21 @@ export default function CategoriesScreen() {
         title="Menu categories"
         subtitle={loading ? undefined : `${counts.all} categories · ${counts.active} active`}
         rightElement={
-          <TouchableOpacity style={styles.addBtn} onPress={openAdd} accessibilityRole="button" accessibilityLabel="Add category">
-            <Plus size={16} color="#FFFFFF" strokeWidth={2.6} />
-            <Text style={styles.addBtnText}>Add</Text>
-          </TouchableOpacity>
+          <View style={styles.headerActions}>
+            <TouchableOpacity
+              style={styles.reorderBtn}
+              onPress={() => router.push('/category-order')}
+              accessibilityRole="button"
+              accessibilityLabel="Change the order customers see categories in"
+            >
+              <ListOrdered size={16} color={Colors.text} />
+              {isTablet ? <Text style={styles.reorderBtnText}>Reorder</Text> : null}
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.addBtn} onPress={openAdd} accessibilityRole="button" accessibilityLabel="Add category">
+              <Plus size={16} color="#FFFFFF" strokeWidth={2.6} />
+              <Text style={styles.addBtnText}>Add</Text>
+            </TouchableOpacity>
+          </View>
         }
       />
 
@@ -508,6 +568,31 @@ export default function CategoriesScreen() {
                 <Text style={[styles.chipText, { color: needsImageOnly ? '#FFFFFF' : Colors.statusPending.text }]}>
                   Needs image {needsImageCount}
                 </Text>
+              </TouchableOpacity>
+            )}
+            {hasUsage && unusedCount > 0 && (
+              <TouchableOpacity
+                style={[styles.chip, unusedOnly && styles.chipOn]}
+                onPress={() => setUnusedOnly((v) => !v)}
+                accessibilityRole="switch"
+                accessibilityState={{ checked: unusedOnly }}
+                accessibilityLabel={`Unused categories, ${unusedCount}`}
+              >
+                <Inbox size={13} color={unusedOnly ? '#FFFFFF' : Colors.textMuted} />
+                <Text style={[styles.chipText, unusedOnly && styles.chipTextOn]}>
+                  Unused <Text style={[styles.chipCount, unusedOnly && styles.chipTextOn]}>{unusedCount}</Text>
+                </Text>
+              </TouchableOpacity>
+            )}
+            {hasUsage && (
+              <TouchableOpacity
+                style={styles.chip}
+                onPress={() => setSortBy((v) => NEXT_SORT[v])}
+                accessibilityRole="button"
+                accessibilityLabel={`Sort: ${SORT_LABEL[sortBy]}. Tap to change`}
+              >
+                <ArrowUpDown size={13} color={Colors.textMuted} />
+                <Text style={styles.chipText}>{SORT_LABEL[sortBy]}</Text>
               </TouchableOpacity>
             )}
           </ScrollView>
@@ -626,7 +711,11 @@ export default function CategoriesScreen() {
       <ConfirmModal
         visible={!!toDelete}
         title="Delete this category?"
-        message={`“${toDelete?.categoryName || ''}” will be deleted and removed from every menu item that uses it. This can’t be undone.`}
+        message={
+          toDelete?.menuItemCount
+            ? `“${toDelete.categoryName}” is used by ${itemsLabel(toDelete.menuItemCount)} in ${toDelete.storeCount ?? 0} store${toDelete.storeCount === 1 ? '' : 's'}. Deleting it removes it from all of them. This can’t be undone.`
+            : `“${toDelete?.categoryName || ''}” isn’t used by any menu items. Delete it? This can’t be undone.`
+        }
         confirmText={deleting ? 'Deleting…' : 'Delete'}
         cancelText="Cancel"
         isDestructive
@@ -638,6 +727,21 @@ export default function CategoriesScreen() {
 }
 
 const styles = StyleSheet.create({
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  reorderBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    height: 40,
+    minWidth: 40,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderColor: Colors.cardBorder,
+    backgroundColor: Colors.background,
+    justifyContent: 'center',
+  },
+  reorderBtnText: { fontSize: 14, fontWeight: '800', color: Colors.text },
   frame: { width: '100%', maxWidth: 1000, alignSelf: 'center' },
   addBtn: {
     flexDirection: 'row',
@@ -689,6 +793,10 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   badgeLeft: { top: 8, left: 8 },
+  badgeRight: { top: 8, right: 8 },
+  badgeCount: { backgroundColor: 'rgba(17, 24, 28, 0.78)' },
+  badgeCountZero: { backgroundColor: 'rgba(255, 255, 255, 0.92)', borderWidth: 1, borderColor: Colors.cardBorder },
+  badgeCountText: { fontSize: 11, fontWeight: '800', color: '#FFFFFF' },
   badgeBottom: { bottom: 8, left: 8, right: 8, justifyContent: 'center' },
   badgeHidden: { backgroundColor: 'rgba(17, 24, 28, 0.72)' },
   badgeHiddenText: { fontSize: 11, fontWeight: '600', color: '#FFFFFF' },
