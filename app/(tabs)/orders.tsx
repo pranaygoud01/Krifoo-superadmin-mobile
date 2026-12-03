@@ -32,6 +32,9 @@ import { getItemOptionsList } from '../../services/receipt-customization.service
 import { Skeleton } from '../../components/Skeleton';
 import { OrderCountdownBadge } from '../../components/OrderCountdownBadge';
 import { EditExpectedTimeModal } from '../../components/order/EditExpectedTimeModal';
+import { BulkCompleteSheet, type BulkPreviewRow } from '../../components/order/BulkCompleteSheet';
+import { UndoBar } from '../../components/order/UndoBar';
+import { UNDO_SECONDS, completionPatch, isCompletable, summarizeSelection, toggleId } from '../../utils/bulkComplete';
 import { FilterSheet, FilterSection, FilterChips } from '../../components/filters/FilterSheet';
 import { getOrderFulfillmentType, matchesOrderTypeFilter, ORDER_TYPE_FILTER_VALUES } from '../../utils/order-fulfillment';
 import { getOrderStatusColor, getOrderStatusSurface, ACTIVE_ORDER_STATUSES } from '../../utils/order-status';
@@ -77,6 +80,7 @@ import {
   CalendarClock,
   Smartphone,
   Globe,
+  ListChecks,
 } from 'lucide-react-native';
 import { printThermalReceipt, isAutoPrintEnabled, getLastPrintJobReport, getOrderScheduleInfo } from '../../services/thermal-print.service';
 import { getSanitizedOrderNotes } from '../../services/printer/receipt-document';
@@ -1382,6 +1386,14 @@ export default function OrdersScreen() {
   const recentMutationsRef = useRef<Map<string, number>>(new Map());
   const isOwnerUser = useAuth().user?.userType !== 'super_admin';
   const [updatingIds, setUpdatingIds] = useState<Set<string>>(new Set());
+
+  // ── Select → Complete (with a 5-second Undo before anything is sent) ──
+  const [selecting, setSelecting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkPreviewOpen, setBulkPreviewOpen] = useState(false);
+  const [undoState, setUndoState] = useState<{ key: number; message: string } | null>(null);
+  /** The completion waiting out its Undo window: ids and how each order looked before */
+  const bulkPendingRef = useRef<{ ids: string[]; snapshots: Map<string, Order> } | null>(null);
   const isFocusedRef = useRef(false);
 
   /** A full load was asked for while another fetch ran — run it as soon as that one finishes. */
@@ -1670,6 +1682,133 @@ export default function OrdersScreen() {
   const activeOrderCount = useMemo(
     () => filteredOrders.filter((o) => o.status !== 'delivered' && o.status !== 'cancelled').length,
     [filteredOrders]
+  );
+
+  /* ── Select → Complete ─────────────────────────────────────────────────── */
+
+  const completableInTab = useMemo(() => activeTabOrders.filter(isCompletable), [activeTabOrders]);
+  const canBulkComplete = isOwnerUser && viewMode === 'tabs';
+
+  // A new tab or view starts a fresh selection
+  useEffect(() => {
+    setSelecting(false);
+    setSelectedIds(new Set());
+  }, [activeTab, viewMode]);
+
+  // Drop selected orders that left this tab (completed elsewhere, filtered out…)
+  useEffect(() => {
+    if (!selectedIds.size) return;
+    const visible = new Set(completableInTab.map((o) => o._id));
+    const kept = [...selectedIds].filter((id) => visible.has(id));
+    if (kept.length !== selectedIds.size) setSelectedIds(new Set(kept));
+  }, [completableInTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const selectedOrders = useMemo(() => completableInTab.filter((o) => selectedIds.has(o._id)), [completableInTab, selectedIds]);
+  const allSelected = completableInTab.length > 0 && selectedOrders.length === completableInTab.length;
+
+  const exitSelecting = () => {
+    setSelecting(false);
+    setSelectedIds(new Set());
+  };
+
+  const previewRows: BulkPreviewRow[] = useMemo(
+    () =>
+      selectedOrders.map((o) => {
+        const patch: any = completionPatch(o);
+        const notes = [patch.acceptanceStatus ? 'accepted first' : null, patch.paymentStatus ? 'cash marked paid' : null].filter(Boolean);
+        return {
+          id: o._id,
+          label: `#${o.orderNumber || o._id.substring(0, 7).toUpperCase()}`,
+          customer: getCustomerName(o),
+          amount: getTotalAmount(o) || 0,
+          fromStatus: statusLabel(o.status),
+          note: notes.length ? notes.join(', ') : undefined,
+        };
+      }),
+    [selectedOrders]
+  );
+
+  /** Sends the completion that has waited out its Undo window. */
+  const commitBulk = async () => {
+    const pending = bulkPendingRef.current;
+    if (!pending) return;
+    bulkPendingRef.current = null;
+    setUndoState(null);
+    const rollback = (ids: string[]) => {
+      setOrders((current) => current.map((o) => (ids.includes(o._id) && pending.snapshots.has(o._id) ? pending.snapshots.get(o._id)! : o)));
+    };
+    try {
+      const res = await orderService.bulkCompleteOrders(pending.ids);
+      if (!res.success || !res.data) {
+        rollback(pending.ids);
+        showToast({ title: 'Orders not completed', message: res.message || 'Nothing was changed. Try again.', type: 'error' });
+        return;
+      }
+      const byId = new Map(res.data.completed.map((o) => [o._id, o]));
+      setOrders((current) => current.map((o) => (byId.has(o._id) ? ({ ...o, ...byId.get(o._id) } as Order) : o)));
+      byId.forEach((_, id) => recentMutationsRef.current.set(id, Date.now()));
+      // Orders the server didn't change go back to how they were (already completed ones stay completed)
+      const failed = res.data.skipped.filter((sk) => !/Already completed/i.test(sk.reason)).map((sk) => sk.orderId);
+      if (failed.length) rollback(failed);
+      showToast(
+        failed.length
+          ? {
+              title: `${byId.size} completed, ${failed.length} not changed`,
+              message: res.data.skipped
+                .filter((sk) => failed.includes(sk.orderId))
+                .slice(0, 3)
+                .map((sk) => `#${sk.orderNumber || sk.orderId.substring(0, 7).toUpperCase()}: ${sk.reason}`)
+                .join(' '),
+              type: 'error',
+            }
+          : { title: 'Orders completed', message: `${byId.size} order${byId.size === 1 ? '' : 's'} saved as completed.`, type: 'success' }
+      );
+    } catch (err: any) {
+      rollback(pending.ids);
+      showToast({ title: 'Orders not completed', message: err?.message || 'Network error. Nothing was changed.', type: 'error' });
+    } finally {
+      pending.ids.forEach((id) => pendingPatchesRef.current.delete(id));
+    }
+  };
+  const commitBulkRef = useRef(commitBulk);
+  commitBulkRef.current = commitBulk;
+
+  /** Moves the selected orders to Completed on screen and starts the Undo countdown. */
+  const startBulkComplete = () => {
+    const targets = selectedOrders;
+    if (!targets.length) return;
+    // A previous completion still in its Undo window is sent now
+    if (bulkPendingRef.current) commitBulkRef.current();
+    const snapshots = new Map(targets.map((o) => [o._id, o]));
+    const patches = new Map(targets.map((o) => [o._id, completionPatch(o)]));
+    patches.forEach((patch, id) => pendingPatchesRef.current.set(id, patch));
+    setOrders((current) => current.map((o) => (patches.has(o._id) ? ({ ...o, ...patches.get(o._id) } as Order) : o)));
+    bulkPendingRef.current = { ids: targets.map((o) => o._id), snapshots };
+    setBulkPreviewOpen(false);
+    exitSelecting();
+    setUndoState({ key: Date.now(), message: `${targets.length} order${targets.length === 1 ? '' : 's'} completed` });
+  };
+
+  const undoBulk = () => {
+    const pending = bulkPendingRef.current;
+    bulkPendingRef.current = null;
+    setUndoState(null);
+    if (!pending) return;
+    pending.ids.forEach((id) => pendingPatchesRef.current.delete(id));
+    setOrders((current) => current.map((o) => (pending.snapshots.has(o._id) ? pending.snapshots.get(o._id)! : o)));
+    showToast({ title: 'Undone', message: 'No orders were changed.', type: 'success' });
+  };
+
+  // Leaving the screen during the Undo window still saves the completion
+  useEffect(
+    () => () => {
+      const pending = bulkPendingRef.current;
+      if (pending) {
+        bulkPendingRef.current = null;
+        orderService.bulkCompleteOrders(pending.ids).catch(() => {});
+      }
+    },
+    []
   );
 
   const setOrderUpdating = (orderId: string, updating: boolean) =>
@@ -2640,6 +2779,43 @@ export default function OrdersScreen() {
         </View>
       )}
 
+      {/* Select → Complete toolbar (Tabs view, owners) */}
+      {canBulkComplete && (selecting || completableInTab.length > 0) && !loading ? (
+        <View style={[styles.selectBar, isTablet && styles.selectBarTablet]}>
+          {selecting ? (
+            <>
+              <TouchableOpacity
+                style={styles.selectAll}
+                onPress={() => setSelectedIds(allSelected ? new Set() : new Set(completableInTab.map((o) => o._id)))}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: allSelected }}
+                accessibilityLabel={`Select all ${completableInTab.length} orders in this tab`}
+              >
+                <View style={[styles.selCheckSmall, allSelected && styles.selCheckOn]}>
+                  {allSelected ? <Check size={13} color="#FFFFFF" strokeWidth={3} /> : selectedIds.size ? <View style={styles.selPartial} /> : null}
+                </View>
+                <Text style={styles.selectAllText}>
+                  {selectedIds.size ? `${selectedIds.size} of ${completableInTab.length} selected` : `Select all (${completableInTab.length})`}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={exitSelecting} style={styles.selectCancel} accessibilityRole="button">
+                <Text style={styles.selectCancelText}>Cancel</Text>
+              </TouchableOpacity>
+            </>
+          ) : (
+            <>
+              <Text style={styles.selectHint} numberOfLines={1}>
+                {`${completableInTab.length} order${completableInTab.length === 1 ? '' : 's'} can be completed`}
+              </Text>
+              <TouchableOpacity style={styles.selectBtn} onPress={() => setSelecting(true)} accessibilityRole="button" accessibilityLabel="Select orders to complete">
+                <ListChecks size={15} color="#11181C" />
+                <Text style={styles.selectBtnText}>Select</Text>
+              </TouchableOpacity>
+            </>
+          )}
+        </View>
+      ) : null}
+
       {/* Content View */}
       {ordersError && orders.length === 0 ? (
         <ErrorState
@@ -2730,7 +2906,7 @@ export default function OrdersScreen() {
           <FlatList
             key={`orders-tab-grid-${tabColumns}`}
             data={activeTabOrders}
-            extraData={updatingIds}
+            extraData={[updatingIds, selecting, selectedIds]}
             keyExtractor={(item) => item._id}
             numColumns={tabColumns}
             contentContainerStyle={[
@@ -2756,6 +2932,24 @@ export default function OrdersScreen() {
                   paperRollSize={paperRollSize}
                   isUpdating={updatingIds.has(item._id)}
                 />
+                {selecting ? (
+                  isCompletable(item) ? (
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      style={[styles.selOverlay, tabColumns > 1 && { left: 7, right: 7 }, selectedIds.has(item._id) && styles.selOverlayOn]}
+                      onPress={() => setSelectedIds((prev) => toggleId(prev, item._id))}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: selectedIds.has(item._id) }}
+                      accessibilityLabel={`Select order #${item.orderNumber || item._id.substring(0, 7).toUpperCase()}`}
+                    >
+                      <View style={[styles.selCheck, selectedIds.has(item._id) && styles.selCheckOn]}>
+                        {selectedIds.has(item._id) ? <Check size={16} color="#FFFFFF" strokeWidth={3} /> : null}
+                      </View>
+                    </TouchableOpacity>
+                  ) : (
+                    <View style={[styles.selOverlay, styles.selOverlayOff, tabColumns > 1 && { left: 7, right: 7 }]} />
+                  )
+                ) : null}
               </View>
             )}
           />
@@ -2930,6 +3124,48 @@ export default function OrdersScreen() {
         }}
       />
 
+      {/* Select → Complete: action bar, preview and Undo */}
+      {selecting && selectedIds.size > 0 ? (
+        // The tab bar sits below this screen and already handles the bottom safe area
+        <View style={styles.bulkActionWrap}>
+          <View style={styles.bulkActionInner}>
+            <View style={styles.bulkActionInfo}>
+              <Text style={styles.bulkActionCount} numberOfLines={1}>
+                {`${selectedIds.size} selected`}
+              </Text>
+              <Text style={styles.bulkActionTotal} numberOfLines={1}>
+                {`£${summarizeSelection(selectedOrders).total.toFixed(2)} total`}
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={styles.bulkActionBtn}
+              onPress={() => setBulkPreviewOpen(true)}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel={`Complete ${selectedIds.size} order${selectedIds.size === 1 ? '' : 's'}`}
+            >
+              <CheckCircle2 size={18} color="#FFFFFF" />
+              <Text style={styles.bulkActionText}>Complete</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : null}
+      <BulkCompleteSheet
+        visible={bulkPreviewOpen}
+        rows={previewRows}
+        summary={summarizeSelection(selectedOrders)}
+        onClose={() => setBulkPreviewOpen(false)}
+        onConfirm={startBulkComplete}
+      />
+      <UndoBar
+        key={undoState?.key}
+        visible={!!undoState}
+        message={undoState?.message || ''}
+        seconds={UNDO_SECONDS}
+        onUndo={undoBulk}
+        onExpire={() => commitBulkRef.current()}
+      />
+
       {/* Edit Expected Time (shared with the order details screen) */}
       <EditExpectedTimeModal
         visible={deliveryTimeModalOpen}
@@ -2948,6 +3184,96 @@ export default function OrdersScreen() {
 }
 
 const styles = StyleSheet.create({
+  selectBar: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 8 },
+  selectBarTablet: { paddingHorizontal: 24 },
+  selectHint: { flex: 1, fontSize: 13, color: '#687076' },
+  selectBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1.5,
+    borderColor: '#E6E8EB',
+    backgroundColor: '#FFFFFF',
+  },
+  selectBtnText: { fontSize: 13, fontWeight: '800', color: '#11181C' },
+  selectAll: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 },
+  selectAllText: { fontSize: 14, fontWeight: '800', color: '#11181C' },
+  selectCancel: { paddingHorizontal: 12, paddingVertical: 7 },
+  selectCancelText: { fontSize: 14, fontWeight: '700', color: '#FF5C39' },
+  selCheckSmall: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 2,
+    borderColor: '#9BA1A6',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FFFFFF',
+  },
+  selPartial: { width: 10, height: 2.5, borderRadius: 2, backgroundColor: '#FF5C39' },
+  selOverlay: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    left: 0,
+    right: 0,
+    borderRadius: 6,
+    borderWidth: 2,
+    // Above the card's own shadow layer on Android
+    zIndex: 2,
+    elevation: 3,
+    borderColor: 'transparent',
+    alignItems: 'flex-end',
+    padding: 10,
+  },
+  selOverlayOn: { borderColor: '#FF5C39', backgroundColor: 'rgba(255, 92, 57, 0.06)' },
+  selOverlayOff: { backgroundColor: 'rgba(255, 255, 255, 0.6)' },
+  selCheck: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 2,
+    borderColor: '#9BA1A6',
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  selCheckOn: { backgroundColor: '#FF5C39', borderColor: '#FF5C39' },
+  bulkActionWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    backgroundColor: '#FFFFFF',
+    borderTopWidth: 1,
+    borderTopColor: '#EEEEEE',
+    alignItems: 'center',
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.08,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: -3 },
+    elevation: 10,
+  },
+  bulkActionInner: { width: '100%', maxWidth: 720, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  bulkActionInfo: { flex: 1, minWidth: 0 },
+  bulkActionCount: { fontSize: 16, fontWeight: '800', color: '#11181C' },
+  bulkActionTotal: { fontSize: 12, fontWeight: '600', color: '#687076', marginTop: 1 },
+  bulkActionBtn: {
+    height: 46,
+    paddingHorizontal: 20,
+    borderRadius: 12,
+    backgroundColor: '#10B981',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  bulkActionText: { fontSize: 15, fontWeight: '800', color: '#FFFFFF' },
   container: { flex: 1, backgroundColor: '#F8F9FA' },
   expectedDeliveryRow: {
     flexDirection: 'row',

@@ -220,7 +220,7 @@ export function DayHoursSheet({
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  footer: { flexDirection: 'row', gap: 10 },
+  footer: { flex: 1, flexDirection: 'row', gap: 10 }, // fills the sheet's footer row
   cards: { flexDirection: 'row', alignItems: 'stretch', gap: 8 },
   arrow: { justifyContent: 'center' },
   arrowText: { fontSize: 18, color: Colors.textSubtle },

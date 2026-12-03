@@ -521,7 +521,10 @@ export function PrimaryButton({
       ) : (
         <>
           {Icon ? <Icon size={16} color={color} /> : null}
-          <Text style={[styles.btnText, { color }]}>{label}</Text>
+          {/* One line always: shrinks slightly with large text sizes instead of wrapping mid-word */}
+          <Text style={[styles.btnText, { color }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
+            {label}
+          </Text>
         </>
       )}
     </TouchableOpacity>

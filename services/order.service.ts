@@ -228,6 +228,18 @@ export const orderService = {
    * If Super Admin: calls PUT /api/admin/orders/:orderId/status (body: { status })
    * If Restaurant Owner: calls PATCH /api/orders/:orderId/status (body: { status })
    */
+  /**
+   * Restaurant owner: mark several orders complete in one request (POST /api/orders/bulk-complete).
+   * New orders are accepted first and cash orders marked paid, as when completing one order.
+   */
+  async bulkCompleteOrders(orderIds: string[]): Promise<{
+    success: boolean;
+    message?: string;
+    data?: { completed: Order[]; skipped: { orderId: string; orderNumber?: string; reason: string }[] };
+  }> {
+    return apiRequest('/api/orders/bulk-complete', { method: 'POST', body: { orderIds } });
+  },
+
   async updateOrderStatus(
     orderId: string,
     status: string

@@ -1,17 +1,27 @@
-import React, { createContext, useContext, useState, useRef, useEffect, useCallback } from 'react';
+/**
+ * App-wide toast ("snackbar"). Same API as before: showToast({ title, message, type, duration, action }).
+ *
+ * Design: a compact dark bar at the bottom (above the tab bar on tab screens), so it never blends
+ * into the white cards behind it. The type shows as a coloured icon; a thin line shows how long it
+ * stays. Tap or swipe down to dismiss. Errors stay longer than successes so they aren't missed.
+ * Screen readers announce every toast.
+ */
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
-  View,
-  Text,
-  StyleSheet,
+  AccessibilityInfo,
   Animated,
-  TouchableOpacity,
-  Dimensions,
+  Easing,
+  PanResponder,
   Platform,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSegments } from 'expo-router';
 import * as Haptics from 'expo-haptics';
-import { CheckCircle2, XCircle, Info, AlertTriangle, X } from 'lucide-react-native';
+import { CheckCircle2, XCircle, Info, AlertTriangle } from 'lucide-react-native';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -24,6 +34,7 @@ export interface ToastOptions {
   message: string;
   type?: ToastType;
   title?: string;
+  /** ms; 0 = stays until dismissed. Defaults by type (see DEFAULT_DURATION). */
   duration?: number;
   action?: ToastAction;
   bottomOffset?: number;
@@ -39,259 +50,178 @@ const ToastContext = createContext<ToastContextType>({
   hideToast: () => {},
 });
 
+/** How long each type stays by default: problems need more reading time than confirmations. */
+export const DEFAULT_DURATION: Record<ToastType, number> = {
+  success: 3000,
+  info: 3500,
+  warning: 4500,
+  error: 5000,
+};
+
+const THEME: Record<ToastType, { color: string; Icon: typeof Info; label: string }> = {
+  success: { color: '#4ADE80', Icon: CheckCircle2, label: 'Success' },
+  error: { color: '#F87171', Icon: XCircle, label: 'Error' },
+  warning: { color: '#FBBF24', Icon: AlertTriangle, label: 'Warning' },
+  info: { color: '#60A5FA', Icon: Info, label: 'Info' },
+};
+
+const OFFSCREEN = 160;
+
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [visible, setVisible] = useState(false);
-  const [toastData, setToastData] = useState<ToastOptions>({ message: '', type: 'info' });
-  const timeoutRef = useRef<any>(null);
+  const [toast, setToast] = useState<ToastOptions & { id: number }>({ id: 0, message: '', type: 'info' });
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const insets = useSafeAreaInsets();
   const segments = useSegments();
-
-  // Animations
-  const slideAnim = useRef(new Animated.Value(140)).current;
-  const opacityAnim = useRef(new Animated.Value(0)).current;
-  const scaleAnim = useRef(new Animated.Value(0.96)).current;
-
-  // Detect whether we are on a bottom-tab screen
   const isTabBarRoute = Array.isArray(segments) && segments[0] === '(tabs)';
 
-  const hideToast = useCallback(() => {
+  const translateY = useRef(new Animated.Value(OFFSCREEN)).current;
+  const dragY = useRef(new Animated.Value(0)).current;
+  const opacity = useRef(new Animated.Value(0)).current;
+  const progress = useRef(new Animated.Value(1)).current;
+
+  const clearTimer = () => {
     if (timeoutRef.current) {
       clearTimeout(timeoutRef.current);
       timeoutRef.current = null;
     }
+  };
 
+  const hideToast = useCallback(() => {
+    clearTimer();
+    progress.stopAnimation();
     Animated.parallel([
-      Animated.timing(slideAnim, {
-        toValue: 140,
-        duration: 220,
-        useNativeDriver: true,
-      }),
-      Animated.timing(opacityAnim, {
-        toValue: 0,
-        duration: 180,
-        useNativeDriver: true,
-      }),
-      Animated.timing(scaleAnim, {
-        toValue: 0.95,
-        duration: 200,
-        useNativeDriver: true,
-      }),
+      Animated.timing(translateY, { toValue: OFFSCREEN, duration: 200, easing: Easing.in(Easing.quad), useNativeDriver: true }),
+      Animated.timing(opacity, { toValue: 0, duration: 160, useNativeDriver: true }),
     ]).start(() => {
       setVisible(false);
+      dragY.setValue(0);
     });
-  }, [slideAnim, opacityAnim, scaleAnim]);
+  }, [translateY, opacity, progress, dragY]);
 
   const showToast = useCallback(
-    ({
-      message,
-      type = 'info',
-      title = '',
-      duration = 3500,
-      action,
-      bottomOffset,
-    }: ToastOptions) => {
-      // Clear previous timeout
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-
-      setToastData({ message, type, title, duration, action, bottomOffset });
+    ({ message, type = 'info', title = '', duration, action, bottomOffset }: ToastOptions) => {
+      clearTimer();
+      const ms = duration ?? DEFAULT_DURATION[type];
+      setToast((prev) => ({ id: prev.id + 1, message, type, title, duration: ms, action, bottomOffset }));
       setVisible(true);
+      dragY.setValue(0);
 
-      // Trigger subtle tactile haptic feedback
       try {
         if (Platform.OS !== 'web') {
-          if (type === 'success') {
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-          } else if (type === 'error') {
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
-          } else if (type === 'warning') {
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
-          } else {
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-          }
+          if (type === 'success') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+          else if (type === 'error') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
+          else if (type === 'warning') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
+          else Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
         }
       } catch {
-        // Ignore haptics on unsupported environments
+        // haptics not available
       }
+      AccessibilityInfo.announceForAccessibility?.([title, message].filter(Boolean).join('. '));
 
-      // Calculate anchored bottom clearance:
-      // On tab bar routes, offset above tab bar (+64px).
-      // On stack / full screens (like printer settings), dock safely just above home gesture bar.
-      const resolvedBottomOffset =
+      // Above the tab bar on tab screens; just above the home indicator elsewhere.
+      const offset =
         bottomOffset !== undefined
           ? bottomOffset
           : isTabBarRoute
-          ? (insets.bottom > 0 ? insets.bottom : 8) + 64
-          : Math.max(insets.bottom, 12) + 12;
+            ? (insets.bottom > 0 ? insets.bottom : 8) + 68
+            : Math.max(insets.bottom, 12) + 12;
 
-      // Animate smoothly into view with spring physics
       Animated.parallel([
-        Animated.spring(slideAnim, {
-          toValue: -resolvedBottomOffset,
-          damping: 20,
-          mass: 0.85,
-          stiffness: 140,
-          useNativeDriver: true,
-        }),
-        Animated.timing(opacityAnim, {
-          toValue: 1,
-          duration: 220,
-          useNativeDriver: true,
-        }),
-        Animated.spring(scaleAnim, {
-          toValue: 1,
-          damping: 18,
-          stiffness: 150,
-          useNativeDriver: true,
-        }),
+        Animated.spring(translateY, { toValue: -offset, damping: 22, mass: 0.8, stiffness: 180, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 1, duration: 180, useNativeDriver: true }),
       ]).start();
 
-      // Auto dismiss after specified duration
-      if (duration > 0) {
-        timeoutRef.current = setTimeout(() => {
-          hideToast();
-        }, duration);
+      progress.stopAnimation();
+      progress.setValue(1);
+      if (ms > 0) {
+        Animated.timing(progress, { toValue: 0, duration: ms, easing: Easing.linear, useNativeDriver: false }).start();
+        timeoutRef.current = setTimeout(hideToast, ms);
       }
     },
-    [isTabBarRoute, insets.bottom, slideAnim, opacityAnim, scaleAnim, hideToast]
+    [isTabBarRoute, insets.bottom, translateY, opacity, progress, dragY, hideToast]
   );
 
-  useEffect(() => {
-    return () => {
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-    };
-  }, []);
+  useEffect(() => () => clearTimer(), []);
 
-  const type = toastData.type || 'info';
+  // Swipe down to dismiss
+  const pan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 6 && Math.abs(g.dy) > Math.abs(g.dx),
+      onPanResponderMove: (_, g) => dragY.setValue(Math.max(0, g.dy)),
+      onPanResponderRelease: (_, g) => {
+        if (g.dy > 40 || g.vy > 0.8) hideToastRef.current();
+        else Animated.spring(dragY, { toValue: 0, useNativeDriver: true }).start();
+      },
+    })
+  ).current;
+  const hideToastRef = useRef(hideToast);
+  hideToastRef.current = hideToast;
 
-  const getTheme = () => {
-    switch (type) {
-      case 'success':
-        return {
-          accentColor: '#10B981',
-          iconColor: '#059669',
-          iconBg: '#ECFDF5',
-          iconBorder: '#A7F3D0',
-          titleColor: '#0F172A',
-          borderColor: '#E2E8F0',
-          icon: <CheckCircle2 size={19} color="#059669" strokeWidth={2.4} />,
-        };
-      case 'error':
-        return {
-          accentColor: '#EF4444',
-          iconColor: '#DC2626',
-          iconBg: '#FEF2F2',
-          iconBorder: '#FECACA',
-          titleColor: '#0F172A',
-          borderColor: '#E2E8F0',
-          icon: <XCircle size={19} color="#DC2626" strokeWidth={2.4} />,
-        };
-      case 'warning':
-        return {
-          accentColor: '#F59E0B',
-          iconColor: '#D97706',
-          iconBg: '#FFFBEB',
-          iconBorder: '#FDE68A',
-          titleColor: '#0F172A',
-          borderColor: '#E2E8F0',
-          icon: <AlertTriangle size={19} color="#D97706" strokeWidth={2.4} />,
-        };
-      default:
-        return {
-          accentColor: '#3B82F6',
-          iconColor: '#2563EB',
-          iconBg: '#EFF6FF',
-          iconBorder: '#BFDBFE',
-          titleColor: '#0F172A',
-          borderColor: '#E2E8F0',
-          icon: <Info size={19} color="#2563EB" strokeWidth={2.4} />,
-        };
-    }
-  };
-
-  const theme = getTheme();
+  const type = toast.type || 'info';
+  const theme = THEME[type];
+  const { Icon } = theme;
+  const hasTitle = Boolean(toast.title);
 
   return (
     <ToastContext.Provider value={{ showToast, hideToast }}>
       {children}
       {visible && (
         <Animated.View
-          style={[
-            styles.toastWrapper,
-            {
-              transform: [{ translateY: slideAnim }, { scale: scaleAnim }],
-              opacity: opacityAnim,
-            },
-          ]}
           pointerEvents="box-none"
+          style={[styles.wrapper, { opacity, transform: [{ translateY: Animated.add(translateY, dragY) }] }]}
         >
-          <View style={[styles.toastCard, { borderColor: theme.borderColor }]}>
-            {/* Left Status Accent Line */}
-            <View style={[styles.leftAccentBar, { backgroundColor: theme.accentColor }]} />
-
-            {/* Icon Tile */}
-            <View
-              style={[
-                styles.iconTile,
-                {
-                  backgroundColor: theme.iconBg,
-                  borderColor: theme.iconBorder,
-                },
-              ]}
+          <View style={styles.card} {...pan.panHandlers}>
+            <TouchableOpacity
+              style={styles.body}
+              activeOpacity={0.85}
+              onPress={hideToast}
+              accessibilityRole="alert"
+              accessibilityLiveRegion={type === 'error' ? 'assertive' : 'polite'}
+              accessibilityLabel={`${theme.label}. ${[toast.title, toast.message].filter(Boolean).join('. ')}`}
+              accessibilityHint="Tap to dismiss"
             >
-              {theme.icon}
-            </View>
-
-            {/* Content Body */}
-            <View style={styles.contentColumn}>
-              {toastData.title ? (
-                <View style={styles.titleRow}>
-                  <Text style={[styles.titleText, { color: theme.titleColor }]} numberOfLines={1}>
-                    {toastData.title}
+              <View style={[styles.iconRing, { backgroundColor: `${theme.color}22` }]}>
+                <Icon size={18} color={theme.color} strokeWidth={2.4} />
+              </View>
+              <View style={styles.texts}>
+                {hasTitle ? (
+                  <Text style={styles.title} numberOfLines={2}>
+                    {toast.title}
                   </Text>
-                  <View style={[styles.statusDot, { backgroundColor: theme.accentColor }]} />
-                </View>
-              ) : null}
-              <Text
-                style={[
-                  styles.messageText,
-                  !toastData.title && styles.singleMessageText,
-                ]}
-                numberOfLines={3}
-              >
-                {toastData.message}
-              </Text>
-            </View>
+                ) : null}
+                {toast.message ? (
+                  <Text style={[styles.message, !hasTitle && styles.messageOnly]} numberOfLines={3}>
+                    {toast.message}
+                  </Text>
+                ) : null}
+              </View>
+            </TouchableOpacity>
 
-            {/* Optional Action Button */}
-            {toastData.action && (
+            {toast.action ? (
               <TouchableOpacity
-                style={styles.actionBtn}
+                style={styles.action}
                 onPress={() => {
-                  toastData.action?.onPress();
+                  toast.action?.onPress();
                   hideToast();
                 }}
-                activeOpacity={0.7}
+                activeOpacity={0.8}
+                accessibilityRole="button"
               >
-                <Text style={[styles.actionBtnText, { color: theme.accentColor }]}>
-                  {toastData.action.label}
+                <Text style={styles.actionText} numberOfLines={1}>
+                  {toast.action.label}
                 </Text>
               </TouchableOpacity>
-            )}
+            ) : null}
 
-            {/* Dismiss Close Icon */}
-            <TouchableOpacity
-              onPress={hideToast}
-              style={styles.closeBtn}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              activeOpacity={0.7}
-              accessibilityLabel="Dismiss notification"
-            >
-              <X size={14} color="#64748B" strokeWidth={2.4} />
-            </TouchableOpacity>
+            {toast.duration ? (
+              <Animated.View
+                style={[
+                  styles.progress,
+                  { backgroundColor: theme.color, width: progress.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }) },
+                ]}
+              />
+            ) : null}
           </View>
         </Animated.View>
       )}
@@ -302,106 +232,37 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 export const useToast = () => useContext(ToastContext);
 
 const styles = StyleSheet.create({
-  toastWrapper: {
+  wrapper: {
     position: 'absolute',
-    bottom: 0,
     left: 0,
     right: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
-    zIndex: 99999,
-    paddingHorizontal: 16,
-  },
-  toastCard: {
-    width: '100%',
-    maxWidth: 480,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    borderWidth: 1.5,
-    paddingVertical: 12,
-    paddingLeft: 14,
-    paddingRight: 10,
-    overflow: 'hidden',
-    // High-end subtle drop shadow
-    shadowColor: '#0F172A',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.12,
-    shadowRadius: 18,
-    elevation: 8,
-  },
-  leftAccentBar: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
     bottom: 0,
-    width: 4,
-    borderTopLeftRadius: 16,
-    borderBottomLeftRadius: 16,
-  },
-  iconTile: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    borderWidth: 1,
     alignItems: 'center',
-    justifyContent: 'center',
-    marginLeft: 2,
-    marginRight: 10,
+    paddingHorizontal: 12,
+    zIndex: 99999,
+    elevation: 99,
   },
-  contentColumn: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingVertical: 1,
-  },
-  titleRow: {
+  card: {
+    width: '100%',
+    maxWidth: 520,
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 2,
-  },
-  titleText: {
-    fontSize: 13.5,
-    fontWeight: '800',
-    letterSpacing: -0.2,
-  },
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    marginLeft: 6,
-  },
-  messageText: {
-    fontSize: 12.5,
-    fontWeight: '500',
-    color: '#475569',
-    lineHeight: 17,
-  },
-  singleMessageText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#1E293B',
-    lineHeight: 18,
-  },
-  actionBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: '#F8FAFC',
-    marginLeft: 8,
-  },
-  actionBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  closeBtn: {
-    width: 28,
-    height: 28,
+    backgroundColor: '#11181C',
     borderRadius: 14,
-    backgroundColor: '#F1F5F9',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginLeft: 8,
+    overflow: 'hidden',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.22,
+    shadowRadius: 14,
+    elevation: 10,
   },
+  body: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 12, paddingLeft: 12, paddingRight: 8 },
+  iconRing: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
+  texts: { flex: 1, gap: 2 },
+  title: { fontSize: 14, fontWeight: '800', color: '#FFFFFF', letterSpacing: -0.1 },
+  message: { fontSize: 13, lineHeight: 18, color: '#C6CBD1' },
+  messageOnly: { fontSize: 14, fontWeight: '600', color: '#FFFFFF' },
+  action: { marginRight: 10, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10, backgroundColor: '#FFFFFF' },
+  actionText: { fontSize: 13, fontWeight: '800', color: '#11181C' },
+  progress: { position: 'absolute', left: 0, bottom: 0, height: 3, opacity: 0.9 },
 });
-
