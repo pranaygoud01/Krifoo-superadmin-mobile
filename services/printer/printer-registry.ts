@@ -1,6 +1,7 @@
 import { PrinterProfile, PosBrand } from '../pos-config.service';
 import { CommandEncoder } from './encoders/encoder.types';
 import { EscPosEncoder } from './encoders/escpos-encoder';
+import { SunmiCommandEncoder } from './encoders/sunmi-command-encoder';
 import { EposXmlEncoder } from './encoders/epos-xml-encoder';
 import { HtmlReceiptEncoder } from './encoders/receipt-lines';
 import { PrinterTransport } from './transports/transport.types';
@@ -79,8 +80,9 @@ export function resolvePrinter(profile: PrinterProfile, options?: ResolvePrinter
         id: 'sunmi_builtin',
         model: 'Sunmi built-in printer',
         profile,
-        // Sunmi accepts raw ESC/POS, so it prints exactly the same document as other printers
-        encoder: EscPosEncoder,
+        // Printed with Sunmi's own API (same document, same columns). Raw ESC/POS printed blank
+        // receipts on some Sunmi firmware even though the paper was fed.
+        encoder: SunmiCommandEncoder,
         transport: new SunmiTransport(options?.orderContext, options?.configContext, options?.templateContext, options?.mode),
       };
 
